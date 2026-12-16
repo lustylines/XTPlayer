@@ -60,7 +60,7 @@ index 75565c2..812c773 100644
      qint64 findClosest(const qint64& value, const QList<qint64>& a);
      void calculateSpeedModifier(int& interval);
 diff --git a/src/lib/handler/httphandler.cpp b/src/lib/handler/httphandler.cpp
-index 666ae0b..cb983a1 100644
+index 666ae0b..c590e82 100644
 --- a/src/lib/handler/httphandler.cpp
 +++ b/src/lib/handler/httphandler.cpp
 @@ -1,9 +1,11 @@
@@ -121,7 +121,7 @@ index 666ae0b..cb983a1 100644
 +    if (!isAuthenticated(request))
 +        return QtFuture::makeReadyValueFuture(QHttpServerResponse(Status::Unauthorized));
 +
-+    const QString id = QUrlQuery(request.url()).queryItemValue("id");
++    const QString id = QUrlQuery(request.url()).queryItemValue("id", QUrl::FullyDecoded);
 +    const auto item = _mediaLibraryHandler->getLibraryCache()->copyItemByID(id);
 +    if (!item || item->libraryPath.isEmpty())
 +        return QtFuture::makeReadyValueFuture(QHttpServerResponse(Status::NotFound));
