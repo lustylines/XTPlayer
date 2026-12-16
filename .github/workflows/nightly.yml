@@ -104,27 +104,35 @@ jobs:
     steps:
       # Built ONCE here and shared by both build.yml and flatpak.yml (which
       # pass web-bundle-artifact: xtp-web to skip their own local build).
+      - name: Checkout XTPlayer for the web library patch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.built-sha }}
+          path: XTPlayer
       - name: Checkout XTEngine
         uses: actions/checkout@v4
         with:
           repository: jcfain/XTEngine
           ref: Development
+          path: XTEngine
+      - name: Apply XTPlayer web library patch
+        run: git -C XTEngine apply "$GITHUB_WORKSPACE/XTPlayer/patches/xtengine-web-library.patch"
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: 'npm'
-          cache-dependency-path: src/wwwsrc/package-lock.json
+          cache-dependency-path: XTEngine/src/wwwsrc/package-lock.json
       - name: Install npm deps
-        working-directory: src/wwwsrc
+        working-directory: XTEngine/src/wwwsrc
         run: npm ci
       - name: Build (production)
-        working-directory: src/wwwsrc
+        working-directory: XTEngine/src/wwwsrc
         run: |
           npm run set-version
           npx ng build --configuration production
       - name: Package bundle
-        run: tar -cJf xtp-web.tar.xz -C src/wwwsrc/dist/xtp-web/browser .
+        run: tar -cJf xtp-web.tar.xz -C XTEngine/src/wwwsrc/dist/xtp-web/browser .
       - name: Upload bundle
         uses: actions/upload-artifact@v4
         with:

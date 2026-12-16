@@ -75,13 +75,37 @@ The **Flatpak** is self-contained: it runs on the `org.freedesktop.Platform` bas
 
 (Building from source with Qt 6.12 needs only glibc 2.34+ on Linux.)
 
+## Web library
+
+Choose **Folders** to browse the directories inside each configured media library. Search and tag filters apply in the selected folder. **All media** returns to the full grid.
+
+The thumbnail badge shows the weighted action count for the item's default script set. Each stroke action on the main linear axis counts twice. Each other axis action counts once. Hover over the badge for the raw counts.
+
+### Run alongside another XTPlayer instance
+
+Use a named profile for the new build and pick an unused web port. The profile keeps its settings, library metadata, and generated thumbnails in its own directory. Existing thumbnail images stored alongside videos can still be displayed.
+
+```sh
+export XTPLAYER_PROFILE=web-preview
+./XTPlayer --add-media-folder "/path/to/videos"
+./XTPlayer --web-server-port 8091
+./XTPlayer --server
+```
+
+Open `http://127.0.0.1:8091`. If both instances use web passwords and you open them in the same browser profile, use different hostnames for them, such as `localhost` and `127.0.0.1`. Browser cookies are shared across ports on the same hostname.
+
+On Windows, set the profile with `$env:XTPLAYER_PROFILE = "web-preview"` in PowerShell before running the same commands with `./XTPlayer.exe`.
+
 ## CI builds (GitHub Actions)
 * **Nightly** — built on check in (and on demand via the Actions "Run workflow" button) from `Development` (XTEngine `Development`). Published to the rolling [`nightly` release](https://github.com/jcfain/XTPlayer/releases/tag/nightly).
 * **Release** — built from `main` (XTEngine `main`) whenever a `v*` tag is pushed (`git tag v0.6.10 && git push origin v0.6.10`).
 * Artifacts: Linux x86_64 + aarch64 AppImages, Windows x86_64 zip, macOS universal (arm64 + x86_64) DMG. All bundle an AV1-capable FFmpeg build (dav1d/aom + hwaccel)
-* The Angular web bundle is built in CI from `XTEngine/src/wwwsrc` — no manual www deploy/commit needed.
+* CI applies `patches/xtengine-web-library.patch` to XTEngine before building the engine and its Angular web bundle.
 
 ## Building from source
+
+XTPlayer and XTEngine should be sibling checkouts. From the XTPlayer checkout, run `git -C ../XTEngine apply ../XTPlayer/patches/xtengine-web-library.patch` before building. The patch was developed against XTEngine commit `4165b991b208d15b06147618138461857c11058c`. Build the web bundle with `npm ci` and `npm run build -- --configuration production` in XTEngine/src/wwwsrc, then copy the contents of dist/xtp-web/browser into XTEngine/src/www.
+
      1. Download and install the following apps
           *  QT Creator Community Open source edition: https://www.qt.io/download 
              During installation, make sure to get Qt 6.11. with the aditional libraries: HTTP Server, Serial port, Speech, Connectivity, MultiMedia, Image formats, Wayland(Linux) and WebSockets.
@@ -98,4 +122,3 @@ The **Flatpak** is self-contained: it runs on the `org.freedesktop.Platform` bas
       7. Do the same for XTEngine but set it to "path to"git/XTEngine/build-release.
       8. Do the same for the debug build if you want to build debug.
       9. You should be able to build now.
-    

@@ -76,32 +76,42 @@ jobs:
       # passes its artifact name, skip the local build - the shared xtp-web
       # artifact is already available to the platform jobs below. Standalone
       # runs (empty input) build locally, exactly as before.
+      - name: Checkout XTPlayer for the web library patch
+        if: ${{ inputs.web-bundle-artifact == '' }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.player-sha != '' && inputs.player-sha || inputs.player-branch }}
+          path: XTPlayer
       - name: Checkout XTEngine
         if: ${{ inputs.web-bundle-artifact == '' }}
         uses: actions/checkout@v4
         with:
           repository: jcfain/XTEngine
           ref: ${{ inputs.engine-branch }}
+          path: XTEngine
+      - name: Apply XTPlayer web library patch
+        if: ${{ inputs.web-bundle-artifact == '' }}
+        run: git -C XTEngine apply "$GITHUB_WORKSPACE/XTPlayer/patches/xtengine-web-library.patch"
       - name: Setup Node
         if: ${{ inputs.web-bundle-artifact == '' }}
         uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: 'npm'
-          cache-dependency-path: src/wwwsrc/package-lock.json
+          cache-dependency-path: XTEngine/src/wwwsrc/package-lock.json
       - name: Install npm deps
         if: ${{ inputs.web-bundle-artifact == '' }}
-        working-directory: src/wwwsrc
+        working-directory: XTEngine/src/wwwsrc
         run: npm ci
       - name: Build (production)
         if: ${{ inputs.web-bundle-artifact == '' }}
-        working-directory: src/wwwsrc
+        working-directory: XTEngine/src/wwwsrc
         run: |
           npm run set-version
           npx ng build --configuration production
       - name: Package bundle
         if: ${{ inputs.web-bundle-artifact == '' }}
-        run: tar -cJf xtp-web.tar.xz -C src/wwwsrc/dist/xtp-web/browser .
+        run: tar -cJf xtp-web.tar.xz -C XTEngine/src/wwwsrc/dist/xtp-web/browser .
       - name: Upload bundle
         if: ${{ inputs.web-bundle-artifact == '' }}
         uses: actions/upload-artifact@v4
@@ -132,6 +142,7 @@ jobs:
       - name: Clone XTEngine (sibling of the workspace, as the .pro files expect)
         run: |
           git clone --depth 1 --branch ${{ inputs.engine-branch }} https://github.com/jcfain/XTEngine.git ../XTEngine
+          git -C ../XTEngine apply "$GITHUB_WORKSPACE/patches/xtengine-web-library.patch"
           # Provenance: log the EXACT commits this build is made from. The
           # XTEngine clone prints no SHA, so without this the engine commit is
           # invisible in the log (this is what made the #113 miss hard to spot).
@@ -468,6 +479,7 @@ jobs:
       - name: Clone XTEngine (sibling of the workspace, as the .pro files expect)
         run: |
           git clone --depth 1 --branch ${{ inputs.engine-branch }} https://github.com/jcfain/XTEngine.git ../XTEngine
+          git -C ../XTEngine apply "$GITHUB_WORKSPACE/patches/xtengine-web-library.patch"
           # Provenance: log the EXACT commits this build is made from. The
           # XTEngine clone prints no SHA, so without this the engine commit is
           # invisible in the log (this is what made the #113 miss hard to spot).
@@ -1126,6 +1138,7 @@ jobs:
       - name: Clone XTEngine (sibling of the workspace, as the .pro files expect)
         run: |
           git clone --depth 1 --branch ${{ inputs.engine-branch }} https://github.com/jcfain/XTEngine.git ../XTEngine
+          git -C ../XTEngine apply "$GITHUB_WORKSPACE/patches/xtengine-web-library.patch"
           # Provenance: log the EXACT commits this build is made from. The
           # XTEngine clone prints no SHA, so without this the engine commit is
           # invisible in the log (this is what made the #113 miss hard to spot).
@@ -1455,6 +1468,7 @@ jobs:
       - name: Clone XTEngine (sibling of the workspace, as the .pro files expect)
         run: |
           git clone --depth 1 --branch ${{ inputs.engine-branch }} https://github.com/jcfain/XTEngine.git ../XTEngine
+          git -C ../XTEngine apply "$GITHUB_WORKSPACE/patches/xtengine-web-library.patch"
           # Provenance: log the EXACT commits this build is made from. The
           # XTEngine clone prints no SHA, so without this the engine commit is
           # invisible in the log (this is what made the #113 miss hard to spot).

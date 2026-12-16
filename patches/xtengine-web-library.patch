@@ -1,0 +1,916 @@
+diff --git a/src/lib/handler/funscripthandler.cpp b/src/lib/handler/funscripthandler.cpp
+index 213b046..333c907 100644
+--- a/src/lib/handler/funscripthandler.cpp
++++ b/src/lib/handler/funscripthandler.cpp
+@@ -316,6 +316,35 @@ void FunscriptHandler::parseScriptInfo(ScriptInfo& script)
+     parseScriptInfo(json, script);
+ }
+ 
++QJsonObject FunscriptHandler::countLibraryActions(const QString &scriptBase, const QStringList &tracks)
++{
++    const auto readIfPresent = [](const QString &path) {
++        return QFileInfo::exists(path) ? readScriptJson(path) : QJsonObject{};
++    };
++    bool hasActions = false;
++    const auto count = [&hasActions](const QJsonObject &script) {
++        if (!script["actions"].isArray())
++            return qsizetype{0};
++        hasActions = true;
++        QHash<qint64, int> actions;
++        jsonToFunscript(script, actions);
++        return actions.size();
++    };
++
++    const auto main = readIfPresent(scriptBase + ".funscript");
++    const auto channels = main[m_sfmaJSONObjectName].toObject();
++    const auto linear = count(channels.contains("stroke") ? channels["stroke"].toObject() : main);
++    qsizetype other = 0;
++    for (const auto &track : tracks) {
++        const auto separate = readIfPresent(scriptBase + "." + track + ".funscript");
++        // A standalone axis file takes precedence over that axis inside the main file.
++        other += count(separate.isEmpty() ? channels[track].toObject() : separate);
++    }
++    if (!hasActions)
++        return {};
++    return {{"linear", qint64(linear)}, {"other", qint64(other)}};
++}
++
+ void FunscriptHandler::setFunscriptSettings(const Track& channelName, Funscript &funscript)
+ {
+     funscript.settings.channel = channelName;
+diff --git a/src/lib/handler/funscripthandler.h b/src/lib/handler/funscripthandler.h
+index 75565c2..812c773 100644
+--- a/src/lib/handler/funscripthandler.h
++++ b/src/lib/handler/funscripthandler.h
+@@ -67,6 +67,7 @@ public:
+     static QJsonObject readScriptJson(QString scriptPath);
+     static void parseScriptInfo(const QJsonObject& json, ScriptInfo& script);
+     static void parseScriptInfo(ScriptInfo& script);
++    static QJsonObject countLibraryActions(const QString &scriptBase, const QStringList &tracks);
+     static void jsonToFunscript(const QJsonObject& json, FunscriptMetadata& metadata);
+ 
+ private:
+@@ -82,7 +83,7 @@ private:
+     static QJsonObject readJson(QByteArray data);
+     void jsonToFunscript(QJsonObject json);
+     void jsonToFunscript(const QJsonObject& json, Funscript& funscript);
+-    void jsonToFunscript(const QJsonObject& json, QHash<qint64, int>& actions);
++    static void jsonToFunscript(const QJsonObject& json, QHash<qint64, int>& actions);
+     void setFunscriptSettings(const Track& channelName, Funscript& funscript);
+     qint64 findClosest(const qint64& value, const QList<qint64>& a);
+     void calculateSpeedModifier(int& interval);
+diff --git a/src/lib/handler/httphandler.cpp b/src/lib/handler/httphandler.cpp
+index 666ae0b..cb983a1 100644
+--- a/src/lib/handler/httphandler.cpp
++++ b/src/lib/handler/httphandler.cpp
+@@ -1,9 +1,11 @@
+ #include "httphandler.h"
+ #include <QUuid>
++#include <QCryptographicHash>
+ #include <QNetworkCookie>
+ #include <QUrlQuery>
+ #include <memory>
+ #include "../tool/transcoder.h"
++#include "../tool/file-util.h"
+ #include "../tool/imagefactory.h"
+ #include "settingshandler.h"
+ #include "funscripthandler.h"
+@@ -438,6 +440,7 @@ HttpHandler::HttpHandler(MediaLibraryHandler* mediaLibraryHandler, QObject *pare
+     _server->route("^/media/(.*\\.(("+SettingsHandler::getSubtitleExtensions().join("|")+")$))?[.]*$", QHttpServerRequest::Method::Get, this, &HttpHandler::handleSubtitle);
+     _server->route("^/exported/(.*\\.((json)$))?[.]*$", QHttpServerRequest::Method::Get, this, &HttpHandler::handleDownloadExported);
+     _server->route("^/media$", QHttpServerRequest::Method::Get, this, &HttpHandler::handleMediaList);
++    _server->route("^/media-action-counts$", QHttpServerRequest::Method::Get, this, &HttpHandler::handleMediaActionCounts);
+     _server->route("^/thumb/.*$", QHttpServerRequest::Method::Get, this, &HttpHandler::handleThumbFile);
+     _server->route("^/funscript/(.*\\.((funscript)$))?[.]*$", QHttpServerRequest::Method::Get, this, &HttpHandler::handleFunscriptFile);
+     _server->route("^/deotest$", QHttpServerRequest::Method::Get, this, &HttpHandler::handleDeo);
+@@ -1240,6 +1243,19 @@ QJsonObject HttpHandler::createMediaObject(const LibraryListItem27& item, QStrin
+     relativePath = relativePath.replace(item.libraryPath +"/", "");
+     object["path"] = hostAddress + "media/" + QString(QUrl::toPercentEncoding(relativePath));
+     object["relativePath"] = "/" + QString(QUrl::toPercentEncoding(relativePath));
++    if (!item.libraryPath.isEmpty()) {
++        const QDir root(item.libraryPath);
++        const QString rootPath = root.absolutePath();
++        const QString relativeFolder = root.relativeFilePath(QFileInfo(item.path).absolutePath());
++        if (!QDir::isAbsolutePath(relativeFolder) && relativeFolder != ".." && !relativeFolder.startsWith("../")) {
++            const auto folders = relativeFolder == "." ? QStringList{} : relativeFolder.split('/');
++            object["libraryFolder"] = QJsonObject{
++                {"rootId", QString::fromLatin1(QCryptographicHash::hash(rootPath.toUtf8(), QCryptographicHash::Sha256).toHex())},
++                {"rootName", root.dirName().isEmpty() ? rootPath : root.dirName()},
++                {"folders", QJsonArray::fromStringList(folders)}
++            };
++        }
++    }
+     if(!item.metadata.subtitle.isEmpty())
+     {
+         QString relativeSubtitlePath = item.metadata.subtitle;
+@@ -1263,6 +1279,7 @@ QJsonObject HttpHandler::createMediaObject(const LibraryListItem27& item, QStrin
+     object["isMFS"] = item.metadata.isMFS;
+     object["tooltip"] = item.metadata.toolTip;
+     object["hasScript"] = !item.script.isEmpty() || !item.zipFile.isEmpty();
++    object["hasActionCounts"] = !item.script.isEmpty() || item.metadata.isMFS || item.metadata.isSFMA;
+     object["thumbState"] = (int)item.thumbState;
+     object["thumbFileLoading"] = LOADING_IMAGE;
+     object["thumbFileLoadingCurrent"] = LOADING_CURRENT_IMAGE;
+@@ -1294,6 +1311,29 @@ QJsonObject HttpHandler::createMediaObject(const LibraryListItem27& item, QStrin
+     return object;
+ }
+ 
++QFuture<QHttpServerResponse> HttpHandler::handleMediaActionCounts(const QHttpServerRequest &request)
++{
++    using Status = QHttpServerResponse::StatusCode;
++    if (!isAuthenticated(request))
++        return QtFuture::makeReadyValueFuture(QHttpServerResponse(Status::Unauthorized));
++
++    const QString id = QUrlQuery(request.url()).queryItemValue("id");
++    const auto item = _mediaLibraryHandler->getLibraryCache()->copyItemByID(id);
++    if (!item || item->libraryPath.isEmpty())
++        return QtFuture::makeReadyValueFuture(QHttpServerResponse(Status::NotFound));
++
++    const QString scriptBase = item->script.isEmpty() ? item->pathNoExtension : XFileUtil::getPathNoExtension(item->script);
++    QStringList tracks;
++    for (const auto &channelName : TCodeChannelLookup::getChannels()) {
++        const auto channel = TCodeChannelLookup::getChannel(channelName);
++        if (channel->track != Track::Stroke && channel->Type != ChannelType::HalfOscillate && !channel->trackName.isEmpty())
++            tracks.append(channel->trackName);
++    }
++    tracks.removeDuplicates();
++    return QtConcurrent::run([scriptBase, tracks]() {
++        return QHttpServerResponse(FunscriptHandler::countLibraryActions(scriptBase, tracks));
++    });
++}
+ 
+ void HttpHandler::handleHereSphere(const QHttpServerRequest &request, QHttpServerResponder &responder)
+ {
+diff --git a/src/lib/handler/httphandler.h b/src/lib/handler/httphandler.h
+index 17d6ea4..84a7f9e 100644
+--- a/src/lib/handler/httphandler.h
++++ b/src/lib/handler/httphandler.h
+@@ -74,6 +74,7 @@ public:
+     // Transcoder::probeDuration.
+     void handleTranscodeDuration(const QHttpServerRequest &req, QHttpServerResponder &responder);
+     void handleMediaList(const QHttpServerRequest &req, QHttpServerResponder &responder);
++    QFuture<QHttpServerResponse> handleMediaActionCounts(const QHttpServerRequest &req);
+     QHttpServerResponse handleThumbFile(const QHttpServerRequest &req);
+     void handleFunscriptFile(const QHttpServerRequest &req, QHttpServerResponder &responder);
+     void handleSettings(const QHttpServerRequest &req, QHttpServerResponder &responder);
+diff --git a/src/lib/handler/settingshandler.cpp b/src/lib/handler/settingshandler.cpp
+index fc3ef4f..28d8df8 100644
+--- a/src/lib/handler/settingshandler.cpp
++++ b/src/lib/handler/settingshandler.cpp
+@@ -1,4 +1,6 @@
+ #include "settingshandler.h"
++#include <QCryptographicHash>
++#include <QRegularExpression>
+ 
+ #include "../tool/file-util.h"
+ #include "../tool/migration.h"
+@@ -56,6 +58,15 @@ SettingsHandler::~SettingsHandler()
+         m_syncFuture.waitForFinished();
+ }
+ 
++bool SettingsHandler::setInstanceProfile(const QString &profile)
++{
++    static const QRegularExpression validProfile("^[a-z0-9][a-z0-9_-]{0,63}\\z");
++    if (!validProfile.match(profile).hasMatch())
++        return false;
++    m_instanceProfile = profile;
++    return true;
++}
++
+ void SettingsHandler::init(QObject* parent)
+ {
+     QString appPath = QString(qgetenv("APPIMAGE"));
+@@ -75,12 +86,19 @@ void SettingsHandler::init(QObject* parent)
+     _appdataLocation = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+     if(_appdataLocation.isEmpty())
+         _appdataLocation = _applicationDirPath;
++    if (!m_instanceProfile.isEmpty())
++        _appdataLocation += "/profiles/" + m_instanceProfile;
+     QDir dir(_appdataLocation);
+     if (!dir.exists())
+         dir.mkpath(_appdataLocation);
+     if(!settings)
+     {
+-        if(QFile::exists(_applicationDirPath + "/settings.json"))
++        if (!m_instanceProfile.isEmpty())
++        {
++            settings = new QSettings(_appdataLocation + "/settings.ini", QSettings::IniFormat, parent);
++            settings->setFallbacksEnabled(false);
++        }
++        else if(QFile::exists(_applicationDirPath + "/settings.json"))
+         {
+             m_isPortable = true;
+             LogHandler::Debug("Found local json. Loading settings from it: "+_applicationDirPath + "/settings.json");
+@@ -151,7 +169,8 @@ void SettingsHandler::Load(QSettings* settingsToLoadFrom)
+         {
+             settingsToLoadFrom->remove("version");
+         }
+-        QString exportDirectory = settingsToLoadFrom->value(SettingKeys::settingsBackupDirectory, _applicationDirPath).toString();
++        const auto defaultExportDirectory = m_instanceProfile.isEmpty() ? _applicationDirPath : _appdataLocation;
++        QString exportDirectory = settingsToLoadFrom->value(SettingKeys::settingsBackupDirectory, defaultExportDirectory).toString();
+         //if(settingsVersion < XTEVersionNum)
+         if(versionLess(settingsVersionMajor, settingsVersionMinor, settingsVersionRevision, settingsVersionPhase))
+         {
+@@ -1536,7 +1555,7 @@ void SettingsHandler::Clear()
+     _saveOnExit = false;
+     settings->clear();
+     settings->sync();
+-    if(!m_isPortable) {
++    if(!m_isPortable && m_instanceProfile.isEmpty()) {
+ #if defined(Q_OS_WIN)
+         QSettings("HKEY_CURRENT_USER\\SOFTWARE\\" ORGANIZATION_NAME, QSettings::NativeFormat).remove("");
+ #elif defined(Q_OS_LINUX) || defined(Q_OS_MAC)
+@@ -2153,12 +2172,16 @@ int SettingsHandler::getTCodePadding()
+ 
+ QString SettingsHandler::getSelectedThumbsDir()
+ {
++    if (!m_instanceProfile.isEmpty())
++        return _appdataLocation + "/thumbs/";
+     auto customThumbDirExists  = !_selectedThumbsDir.isEmpty() && QFileInfo::exists(_selectedThumbsDir);
+     return (customThumbDirExists ? _selectedThumbsDir + "/" : _appdataLocation + "/thumbs/");
+ }
+ 
+ QString SettingsHandler::getManagedThumbPathNoExtension(const LibraryListItem27* item)
+ {
++    if (!m_instanceProfile.isEmpty())
++        return getSelectedThumbsDir() + QString::fromLatin1(QCryptographicHash::hash(item->path.toUtf8(), QCryptographicHash::Sha256).toHex());
+     return getSelectedThumbsDir() + item->nameNoExtension;
+ }
+ 
+@@ -2182,7 +2205,7 @@ void SettingsHandler::setUseMediaDirForThumbs(bool value)
+ }
+ bool SettingsHandler::getUseMediaDirForThumbs()
+ {
+-    return _useMediaDirForThumbs;
++    return m_instanceProfile.isEmpty() && _useMediaDirForThumbs;
+ }
+ 
+ ConnectionInterface SettingsHandler::getSelectedOutputDevice()
+@@ -3619,6 +3642,7 @@ void SettingsHandler::setForceMetaDataFullProcessComplete()
+ 
+ QSettings* SettingsHandler::settings;
+ bool SettingsHandler::m_isPortable = false;
++QString SettingsHandler::m_instanceProfile;
+ bool SettingsHandler::m_isAppImage = false;
+ QString SettingsHandler::m_appimageMountDir;
+ QMap<QString, QVariant> SettingsHandler::m_changedSettings;
+diff --git a/src/lib/handler/settingshandler.h b/src/lib/handler/settingshandler.h
+index f75bd7f..56c6e93 100644
+--- a/src/lib/handler/settingshandler.h
++++ b/src/lib/handler/settingshandler.h
+@@ -76,6 +76,7 @@ public:
+ 
+     static void setSaveOnExit(bool enabled);
+     static bool getFirstLoad();
++    static bool setInstanceProfile(const QString &profile);
+     static void init(QObject* parent = nullptr);
+     static void Load(QSettings* settingsToLoadFrom = 0);
+     static void Save(QSettings* settingsToSaveTo = 0);
+@@ -531,6 +532,7 @@ private:
+     SettingsHandler();
+     ~SettingsHandler();
+     static bool m_isPortable;
++    static QString m_instanceProfile;
+     static bool m_isAppImage;
+     static QString m_appimageMountDir;
+     static QMap<QString, QVariant> m_changedSettings;
+diff --git a/src/lib/tool/medialibrarycache.cpp b/src/lib/tool/medialibrarycache.cpp
+index e9aaa15..3a25950 100644
+--- a/src/lib/tool/medialibrarycache.cpp
++++ b/src/lib/tool/medialibrarycache.cpp
+@@ -121,6 +121,16 @@ LibraryListItem27* MediaLibraryCache::findItemByID(const QString &value)
+         return &m_items[itr - m_items.begin()];
+     return 0;
+ }
++
++std::optional<LibraryListItem27> MediaLibraryCache::copyItemByID(const QString &value)
++{
++    const QReadLocker locker(&m_mutex);
++    for (const auto &item : m_items) {
++        if (item.ID == value)
++            return item;
++    }
++    return std::nullopt;
++}
+ int MediaLibraryCache::findItemIndexByID(const QString &value)
+ {
+     const QReadLocker locker(&m_mutex);
+diff --git a/src/lib/tool/medialibrarycache.h b/src/lib/tool/medialibrarycache.h
+index 813425d..290ceb1 100644
+--- a/src/lib/tool/medialibrarycache.h
++++ b/src/lib/tool/medialibrarycache.h
+@@ -3,6 +3,7 @@
+ #define MEDIALIBRARYCACHE_H
+ 
+ #include <QReadWriteLock>
++#include <optional>
+ 
+ #include "../struct/LibraryListItem27.h"
+ 
+@@ -31,6 +32,7 @@ public:
+     void clear();
+     float getProgress(const LibraryListItem27 &value);
+     LibraryListItem27* findItemByID(const QString &value);
++    std::optional<LibraryListItem27> copyItemByID(const QString &value);
+     LibraryListItem27* findItemByNameNoExtension(const QString &value);
+     LibraryListItem27* findItemByName(const QString &value);
+     LibraryListItem27* findItemByMediaPath(const QString &value);
+diff --git a/src/tests/t_funscripthandler.cpp b/src/tests/t_funscripthandler.cpp
+index 1fcc1e6..dbcb413 100644
+--- a/src/tests/t_funscripthandler.cpp
++++ b/src/tests/t_funscripthandler.cpp
+@@ -11,6 +11,40 @@
+ 
+ #include "lib/handler/funscripthandler.h"
+ #include "lib/lookup/tcodechannellookup.h"
++#include "lib/tool/file-util.h"
++
++void T_FunscriptHandler::countsLinearAndSeparateTracks()
++{
++    const QJsonObject first{{"at", 0}, {"pos", 10}};
++    const QJsonObject second{{"at", 500}, {"pos", 90}};
++    const QJsonObject embedded{{"actions", QJsonArray{first, second}}};
++    const QJsonObject root{
++        {"actions", QJsonArray{first}},
++        {"channels", QJsonObject{{"stroke", embedded}, {"twist", embedded}, {"roll", embedded}}}
++    };
++    const QString main = writeScriptFile(root);
++    QVERIFY(!main.isEmpty());
++    const QString base = XFileUtil::getPathNoExtension(main);
++    QVERIFY(QFile::rename(writeScript({{0, 0}, {0, 1}}), base + ".twist.funscript"));
++    QVERIFY(QFile::rename(writeScript({{0, 0}}), base + " alternate.funscript"));
++
++    const auto counts = FunscriptHandler::countLibraryActions(base, {"twist", "roll"});
++    QCOMPARE(counts["linear"].toInt(-1), 2);
++    QCOMPARE(counts["other"].toInt(-1), 3);
++}
++
++void T_FunscriptHandler::countsLegacyAndEmptyScripts()
++{
++    const QString legacy = writeScript({{0, 0}, {10, 100}});
++    const auto legacyCounts = FunscriptHandler::countLibraryActions(XFileUtil::getPathNoExtension(legacy), {});
++    QCOMPARE(legacyCounts["linear"].toInt(-1), 2);
++    QCOMPARE(legacyCounts["other"].toInt(-1), 0);
++
++    const auto empty = writeScript({});
++    const auto emptyCounts = FunscriptHandler::countLibraryActions(XFileUtil::getPathNoExtension(empty), {});
++    QCOMPARE(emptyCounts["linear"].toInt(-1), 0);
++    QVERIFY(FunscriptHandler::countLibraryActions(m_tempDir.filePath("missing"), {}).isEmpty());
++}
+ 
+ void T_FunscriptHandler::initTestCase()
+ {
+@@ -475,4 +509,4 @@ void T_FunscriptHandler::readScriptJsonInvalidFile()
+ 
+     QJsonObject json = FunscriptHandler::readScriptJson(path);
+     QVERIFY(json.isEmpty());
+-}
+\ No newline at end of file
++}
+diff --git a/src/tests/t_funscripthandler.h b/src/tests/t_funscripthandler.h
+index dc65ca7..e1bde70 100644
+--- a/src/tests/t_funscripthandler.h
++++ b/src/tests/t_funscripthandler.h
+@@ -103,6 +103,8 @@ private slots:
+ 
+     // readScriptJson returns an empty object for an invalid file.
+     void readScriptJsonInvalidFile();
++    void countsLinearAndSeparateTracks();
++    void countsLegacyAndEmptyScripts();
+ 
+ private:
+     // Writes the given (at, pos) pairs as a funscript JSON file and returns
+@@ -123,4 +125,4 @@ private:
+     QTemporaryDir m_tempDir;
+ };
+ 
+-#endif // T_FUNSCRIPTHANDLER_H
+\ No newline at end of file
++#endif // T_FUNSCRIPTHANDLER_H
+diff --git a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.css b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.css
+index 4b0752c..b22251c 100644
+--- a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.css
++++ b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.css
+@@ -170,6 +170,15 @@
+     padding: 0;
+     filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.8));
+ }
++.media-thumb-badge--actions {
++    top: 4px;
++    left: 4px;
++    max-width: calc(100% - 35px);
++    padding: 4px 5px;
++    font-size: 0.6875rem;
++    font-weight: 600;
++    pointer-events: auto;
++}
+ .media-thumb-badge--alt {
+     bottom: 4px;
+     right: 4px;
+@@ -371,4 +380,4 @@
+ 
+ .media-item-playing .name {
+     color: var(--media-item-playing-color);
+-}
+\ No newline at end of file
++}
+diff --git a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.html b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.html
+index fc66ca5..4be0e66 100644
+--- a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.html
++++ b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.html
+@@ -25,6 +25,13 @@
+     <div class="media-overlay">
+       <span class="play-icon">&#9654;</span>
+     </div>
++    @if (actionCounts; as counts) {
++      @let breakdown = (counts.linear | number) + ' stroke actions × ' + linearActionWeight + ' + ' + (counts.other | number) + ' other actions';
++      <span class="media-thumb-badge media-thumb-badge--actions" role="img"
++        [attr.aria-label]="'Weighted script actions. ' + breakdown" [title]="breakdown">
++        {{ counts.linear * linearActionWeight + counts.other | number }} weighted actions
++      </span>
++    }
+     @if (hasWatched()) {
+       <div class="media-thumb-badge media-thumb-badge--watched" title="Watched">
+         <svg [style.width]="headerButtonIconDimension()" [style.height]="headerButtonIconDimension()">
+@@ -81,4 +88,4 @@
+ 
+ <ng-template #myLazyLoad let-item="item">
+   <img [ngSrc]="getThumbPath(item)" fill [alt]="item.name" class="media-thumb-nail lazy" />
+-</ng-template> -->
+\ No newline at end of file
++</ng-template> -->
+diff --git a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.ts b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.ts
+index acc34c4..441ee00 100644
+--- a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.ts
++++ b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.ts
+@@ -1,7 +1,8 @@
+ import { Component, AfterViewChecked, ElementRef, EventEmitter, input, Input, OnChanges, OnInit, Output, ChangeDetectionStrategy, QueryList, ViewChild, ViewChildren } from '@angular/core';
+ import { SimpleChanges } from '@angular/core';
+ import { FormsModule } from '@angular/forms';
+-import { MediaItem, ScriptInfo } from '../../models/interfaces';
++import { MediaActionCounts, MediaItem, ScriptInfo } from '../../models/interfaces';
++import { DecimalPipe } from '@angular/common';
+ import { ScriptContainerType, ScriptType, ThumbObjectFit } from '../../models/enums';
+ import { VideoService } from '../../services/video.service';
+ import { ClickStopPropagation } from '../../directives/stop-propegation';
+@@ -11,13 +12,14 @@ import { GenericOverlayService } from '../../services/overlay.service';
+ import { LocalSettingsService } from '../../services/local-settings.service';
+ import { SettingsService } from '../../services/settings.service';
+ import { MediaListService } from '../../services/media-list-service';
++import { MediaService } from '../../services/media.service';
+ import { MediaItemPropertiesComponent } from '../media-item-properties/media-item-properties.component';
+ import { getMediaThumbPath } from '../../utils/utils';
+ import { Subscription } from 'rxjs';
+ 
+ @Component({
+     selector: 'app-media-list-item',
+-    imports: [FormsModule, ClickStopPropagation, LazySrcDirective, MediaListItemContextMenuComponent],
++    imports: [DecimalPipe, FormsModule, ClickStopPropagation, LazySrcDirective, MediaListItemContextMenuComponent],
+     templateUrl: './media-list-item.component.html',
+     changeDetection: ChangeDetectionStrategy.Eager,
+     styleUrl: './media-list-item.component.css'
+@@ -48,6 +50,9 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
+   update = new EventEmitter<MediaItem>()
+ 
+   altScripts: ScriptInfo[] = [];
++  actionCounts: MediaActionCounts | null = null;
++  readonly linearActionWeight = 2;
++  private actionCountsSubscription?: Subscription;
+   // All tags for the current item, and how many are hidden behind the "+<n>"
+   // overflow badge (see computeVisibleTags()).
+   tags: string[] = [];
+@@ -170,6 +175,7 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
+     private overlayService: GenericOverlayService,
+     private localSettingsService: LocalSettingsService,
+     private mediaListService: MediaListService,
++    private mediaService: MediaService,
+     private settingsService: SettingsService
+   ) {
+     this.subscriptions.add(
+@@ -196,6 +202,13 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
+   // item is updated in place) so re-derive item state whenever the input changes
+   ngOnChanges(changes: SimpleChanges): void {
+     if (changes['item'] && this.item) {
++      this.actionCountsSubscription?.unsubscribe();
++      this.actionCounts = null;
++      if (this.item.hasActionCounts) {
++        this.actionCountsSubscription = this.mediaService.getActionCounts(this.item).subscribe(counts => {
++          this.actionCounts = counts;
++        });
++      }
+       this.altScripts = [];
+       this.filterAltScripts(this.item);
+       this.tags = this.item.metaData?.tags ? [...this.item.metaData.tags] : [];
+@@ -301,6 +314,7 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
+ 
+ 
+   ngOnDestroy(): void {
++    this.actionCountsSubscription?.unsubscribe();
+     if (this.longPressTimer !== null) {
+       clearTimeout(this.longPressTimer);
+       this.longPressTimer = null;
+@@ -525,4 +539,4 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
+         this.altScripts.push(x);
+     });
+   }
+-}
+\ No newline at end of file
++}
+diff --git a/src/wwwsrc/src/app/components/media-list/media-list.component.css b/src/wwwsrc/src/app/components/media-list/media-list.component.css
+index 8ab9f2c..c2b65b9 100644
+--- a/src/wwwsrc/src/app/components/media-list/media-list.component.css
++++ b/src/wwwsrc/src/app/components/media-list/media-list.component.css
+@@ -115,6 +115,50 @@
+     justify-content: center;
+ }
+ 
++.library-navigation {
++    padding: 6px 10px;
++    display: grid;
++    gap: 6px;
++    font-size: 0.875rem;
++}
++
++.library-breadcrumbs, .library-folders {
++    display: flex;
++    align-items: center;
++    flex-wrap: wrap;
++    gap: 6px;
++}
++
++.library-folders {
++    margin: 0;
++    padding: 0;
++    list-style: none;
++    max-height: 7rem;
++    overflow-y: auto;
++}
++
++.library-navigation button {
++    max-width: 100%;
++    padding: 5px 10px;
++    border: 1px solid #5b6270;
++    border-radius: 5px;
++    color: inherit;
++    background: #222631;
++    font: inherit;
++    cursor: pointer;
++    overflow-wrap: anywhere;
++}
++
++.library-navigation button:hover,
++.library-navigation button[aria-pressed="true"] {
++    background: #41495c;
++}
++
++.folder-current {
++    font-weight: 600;
++    overflow-wrap: anywhere;
++}
++
+ /* Full screen overlay: the media list view is re-parented into the video
+    container (the full screen element) and slides up as a full-width bottom
+    sheet that covers the entire video (including the controls) while open.
+@@ -164,4 +208,4 @@
+ 
+ .media-list-status-text {  
+   font-size: 1.3em;
+-}
+\ No newline at end of file
++}
+diff --git a/src/wwwsrc/src/app/components/media-list/media-list.component.html b/src/wwwsrc/src/app/components/media-list/media-list.component.html
+index db48c26..6171de4 100644
+--- a/src/wwwsrc/src/app/components/media-list/media-list.component.html
++++ b/src/wwwsrc/src/app/components/media-list/media-list.component.html
+@@ -8,7 +8,34 @@
+        item, so it pushes the list down by its own height). Empty (zero height)
+        when the suggestions are in their normal grid position. -->
+   <div #suggestionsHost class="suggestions-host"></div>
+-  @if (noMedia()) {
++  @if (mediaListService.foldersAvailable) {
++    <nav class="library-navigation" aria-label="Media library">
++      <div class="library-breadcrumbs">
++        <button type="button" [attr.aria-pressed]="!mediaListService.folderPath" (click)="selectFolder()">All media</button>
++        <button type="button" [attr.aria-pressed]="!!mediaListService.folderPath" (click)="selectFolder([])">Folders</button>
++        @if (mediaListService.folderPath; as path) {
++          @for (folder of path; track $index; let last = $last) {
++            <span aria-hidden="true">/</span>
++            @if (last) {
++              <span class="folder-current" aria-current="location">{{ folder.label || folder.name }}</span>
++            } @else {
++              <button type="button" (click)="selectFolder(path.slice(0, $index + 1))">{{ folder.label || folder.name }}</button>
++            }
++          }
++        }
++      </div>
++      @if (mediaListService.folderPath; as path) {
++        @if (mediaListService.childFolders.length) {
++          <ul class="library-folders">
++            @for (folder of mediaListService.childFolders; track folder.key) {
++              <li><button type="button" (click)="selectFolder([...path, folder])">{{ folder.label || folder.name }}</button></li>
++            }
++          </ul>
++        }
++      }
++    </nav>
++  }
++  @if (!mediaLoading && noMedia() && !mediaListService.childFolders.length) {
+     <div id="noMedia" class="media-list-status"><span class="media-list-status-text">No media found</span></div>
+   }
+   @if (mediaLoading) {
+@@ -17,7 +44,6 @@
+       <div style="padding-top: 10px;">{{mediaLoadingStatus}}</div>
+     </div>
+   }
+-  @if (!noMedia()) {
+     <cdk-virtual-scroll-viewport #mediaListContainer class="media-list" [itemSize]="rowHeight" [minBufferPx]="rowHeight * 4" [maxBufferPx]="rowHeight * 8">
+       <div *cdkVirtualFor="let row of rows; trackBy: trackRow" class="media-row">
+           @for (item of row; track item.id) {
+@@ -38,5 +64,4 @@
+           }
+         </div>
+     </cdk-virtual-scroll-viewport>
+-}
+-</div>
+\ No newline at end of file
++</div>
+diff --git a/src/wwwsrc/src/app/components/media-list/media-list.component.ts b/src/wwwsrc/src/app/components/media-list/media-list.component.ts
+index af5f84a..eac5652 100644
+--- a/src/wwwsrc/src/app/components/media-list/media-list.component.ts
++++ b/src/wwwsrc/src/app/components/media-list/media-list.component.ts
+@@ -12,6 +12,7 @@ import { MediaService } from '../../services/media.service';
+ import { MediaListOverlayService } from '../../services/media-list-overlay.service';
+ import { SuggestionsOverlayService } from '../../services/suggestions-overlay.service';
+ import { Roles } from '../../models/enums';
++import { MediaFolderCrumb } from '../../utils/media-folders';
+ 
+ @Component({
+     selector: 'app-media-list',
+@@ -105,7 +106,7 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+     private localSettingsService: LocalSettingsService,
+     private messageHandlerService: MessageHandlerService,
+     private videoService: VideoService,
+-    private mediaListService: MediaListService,
++    protected mediaListService: MediaListService,
+     private mediaListOverlayService: MediaListOverlayService,
+     private suggestionsOverlayService: SuggestionsOverlayService,
+     private elementRef: ElementRef<HTMLElement>
+@@ -248,13 +249,6 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+     return row && row.length ? `${row[0].id}:${this.columns}` : index;
+   };
+ 
+-  // The item id sequence the current rows were chunked from. buildRows() skips
+-  // re-chunking only when both the column count and this sequence are unchanged.
+-  // Comparing ids (not object references) keeps the in-place item swap in
+-  // updateItem() from forcing a full re-diff, while a re-sorted or re-filtered
+-  // list (same length, new order) still rebuilds.
+-  private rowsBuiltForIds: string[] = [];
+-
+   private buildRows() {
+     const containerWidth = this.mediaListContainer?.elementRef.nativeElement.clientWidth || window.innerWidth;
+     const itemWidth = this.widthInt + 10; // .media-item margin 5px each side
+@@ -273,18 +267,17 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+       rows.push(this.mediaList.slice(i, i + columns));
+     }
+     this.rows = rows;
+-    this.rowsBuiltForIds = this.mediaList.map(m => m.id);
+   }
+ 
+   // True when mediaList holds the same items in the same order as the list the
+   // rows were last chunked from.
+   private listOrderUnchanged(): boolean {
+     const list = this.mediaList;
+-    if (list.length !== this.rowsBuiltForIds.length) {
++    if (Math.ceil(list.length / this.columns) !== this.rows.length) {
+       return false;
+     }
+     for (let i = 0; i < list.length; i++) {
+-      if (list[i].id !== this.rowsBuiltForIds[i]) {
++      if (list[i] !== this.rows[Math.floor(i / this.columns)][i % this.columns]) {
+         return false;
+       }
+     }
+@@ -341,6 +334,11 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+     return this.mediaList?.length == 0;
+   }
+ 
++  selectFolder(path?: MediaFolderCrumb[]): void {
++    this.mediaListService.selectFolder(path);
++    this.mediaListContainer?.scrollToIndex(0);
++  }
++
+   onItemClick(item: MediaItem) {
+     this.videoService.playVideo(item);
+     // Selecting a video closes the full screen media sheet so the new video is
+@@ -379,12 +377,13 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+ 
+   private updateItem(item: MediaItem)
+   {
++    this.mediaListService.updateMediaItem(item);
++    if (this.videoService.isItemPlaying(item)) {
++      this.videoService.playingMediaItem = item;
++    }
+     var index = this.mediaList.findIndex(x => x.id == item.id);
+     if(index > -1) {
+-      this.mediaListService.updateMediaItem(item);
+-      if(this.videoService.isItemPlaying(item)) {
+-        this.videoService.playingMediaItem = item;
+-      }
++      this.mediaList[index] = item;
+       // Swap the item in place in its row. Rebuilding all rows here would
+       // re-chunk the entire list and force the virtual scroller to re-diff
+       // every row on each update message - the inner @for (track item.id)
+diff --git a/src/wwwsrc/src/app/models/interfaces.ts b/src/wwwsrc/src/app/models/interfaces.ts
+index b8caa6e..db76b9d 100644
+--- a/src/wwwsrc/src/app/models/interfaces.ts
++++ b/src/wwwsrc/src/app/models/interfaces.ts
+@@ -21,6 +21,8 @@ export interface MediaItem {
+     displayName: string;
+     path: string;
+     relativePath: string;
++    libraryFolder?: { rootId: string; rootName: string; folders: string[] };
++    hasActionCounts?: boolean;
+     subtitle: string;
+     subtitleRelative: string;
+     script: string;
+@@ -48,6 +50,11 @@ export interface MediaItem {
+     metaData: MediaItemMetaData;
+ }
+ 
++export interface MediaActionCounts {
++    linear: number;
++    other: number;
++}
++
+ // When adding dates, make sure to add it to utils.ts convertMediaItemDates
+ // As well for websocket transmition 
+ export interface MediaItemMetaData {
+@@ -336,4 +343,4 @@ export interface XTPWebMediaState {
+     currentTime: number;
+     duration: number;
+     playbackSpeed: number;
+-}
+\ No newline at end of file
++}
+diff --git a/src/wwwsrc/src/app/services/media-list-service.ts b/src/wwwsrc/src/app/services/media-list-service.ts
+index 82342cf..136c112 100644
+--- a/src/wwwsrc/src/app/services/media-list-service.ts
++++ b/src/wwwsrc/src/app/services/media-list-service.ts
+@@ -8,6 +8,7 @@ import { LocalSettingsService } from "./local-settings.service";
+ import { MediaType, ShowMode, SortMode, ThumbState } from "../models/enums";
+ import { HttpClient } from "@angular/common/http";
+ import { convertMediaItemDates } from "../utils/utils";
++import { browseMediaFolders, MediaFolderCrumb } from '../utils/media-folders';
+ 
+ @Injectable({
+   providedIn: 'root'
+@@ -57,6 +58,9 @@ export class MediaListService {
+     }
+ 
+     setMediaList(list: MediaItem[]): void {
++        this.foldersAvailable = list.some(item => !!item.libraryFolder);
++        if (!this.foldersAvailable)
++            this.folderPath = undefined;
+         this.mediaListSubject.next(list);
+         this.applyFilterAndSort();
+     }
+@@ -95,6 +99,26 @@ export class MediaListService {
+     sortBy: SortMode = this.localSettingsService.sortDefault;
+     show: ShowMode = this.localSettingsService.showDefault;
+     thumbSize: number = this.localSettingsService.thumbSizeDefault;
++    foldersAvailable = false;
++    folderPath?: MediaFolderCrumb[];
++    childFolders: MediaFolderCrumb[] = [];
++    private filteredList: MediaItem[] = [];
++
++    selectFolder(path?: MediaFolderCrumb[]): void {
++        this.folderPath = path;
++        this.displayFilteredList();
++    }
++
++    private displayFilteredList(): void {
++        if (!this.folderPath) {
++            this.childFolders = [];
++            this.mediaListDisplayedSubject.next(this.filteredList);
++            return;
++        }
++        const view = browseMediaFolders(this.filteredList, this.folderPath);
++        this.childFolders = view.folders;
++        this.mediaListDisplayedSubject.next(view.items);
++    }
+ 
+     private selectedTags: string[] = [];
+     private shufflePlayMode: boolean = false;
+@@ -312,7 +336,8 @@ export class MediaListService {
+ 
+         // Cancelable: abort emission if a newer call started
+         if (this.filterAndSortGeneration !== gen) return;
+-        this.mediaListDisplayedSubject.next(list);
++        this.filteredList = list;
++        this.displayFilteredList();
+     }
+ 
+     // //https://stackoverflow.com/questions/2450954/how-to-randomize-shuffle-a-javascript-array
+diff --git a/src/wwwsrc/src/app/services/media.service.ts b/src/wwwsrc/src/app/services/media.service.ts
+index aa436c3..696cdb5 100644
+--- a/src/wwwsrc/src/app/services/media.service.ts
++++ b/src/wwwsrc/src/app/services/media.service.ts
+@@ -1,7 +1,7 @@
+ import { Injectable } from '@angular/core';
+-import { Observable, of } from 'rxjs';
++import { catchError, map, Observable, of, shareReplay } from 'rxjs';
+ import { HttpClient } from '@angular/common/http';
+-import { MediaItem, MediaItemMetaData } from '../models/interfaces';
++import { MediaActionCounts, MediaItem, MediaItemMetaData } from '../models/interfaces';
+ import { MediaType } from '../models/enums';
+ import { AppStateService } from './app-state.service';
+ import { WebsocketService } from './websocket.service';
+@@ -12,6 +12,8 @@ import { MediaListService } from './media-list-service';
+   providedIn: 'root'
+ })
+ export class MediaService {
++  private readonly actionCounts = new WeakMap<MediaItem, Observable<MediaActionCounts | null>>();
++
+   constructor(
+     private http: HttpClient,
+     private appState: AppStateService,
+@@ -24,6 +26,19 @@ export class MediaService {
+     return this.http.get<any>('/media');
+   }
+ 
++  getActionCounts(item: MediaItem): Observable<MediaActionCounts | null> {
++    let counts = this.actionCounts.get(item);
++    if (!counts) {
++      counts = this.http.get<Partial<MediaActionCounts>>('/media-action-counts', { params: { id: item.id } }).pipe(
++        map(({ linear, other }) => typeof linear === 'number' && typeof other === 'number' ? { linear, other } : null),
++        catchError(() => of(null)),
++        shareReplay({ bufferSize: 1, refCount: true }),
++      );
++      this.actionCounts.set(item, counts);
++    }
++    return counts;
++  }
++
+   loadMediaList(): void {
+     this.http.get<any>('/media').subscribe({
+       next: (response) => {
+@@ -81,4 +96,4 @@ export class MediaService {
+   toggleShufflePlay(): void {
+     this.appState.setShufflePlayMode(!this.appState.shufflePlayMode);
+   }
+-}
+\ No newline at end of file
++}
+diff --git a/src/wwwsrc/src/app/utils/media-folders.ts b/src/wwwsrc/src/app/utils/media-folders.ts
+new file mode 100644
+index 0000000..991628a
+--- /dev/null
++++ b/src/wwwsrc/src/app/utils/media-folders.ts
+@@ -0,0 +1,47 @@
++import type { MediaItem } from '../models/interfaces';
++
++export interface MediaFolderCrumb {
++    key: string;
++    name: string;
++    label?: string;
++}
++
++export function browseMediaFolders(list: MediaItem[], path: MediaFolderCrumb[]): { folders: MediaFolderCrumb[]; items: MediaItem[] } {
++    const items: MediaItem[] = [];
++    const children = new Map<string, MediaFolderCrumb>();
++    const [root, ...ancestors] = path;
++    for (const item of list) {
++        const location = item.libraryFolder;
++        if (!location) continue;
++
++        const { rootId, rootName, folders } = location;
++        if (!root) {
++            children.set(rootId, { key: rootId, name: rootName });
++            continue;
++        }
++        if (root.key !== rootId || !ancestors.every((part, index) => part.key === folders[index]))
++            continue;
++
++        const child = folders[ancestors.length];
++        if (child === undefined)
++            items.push(item);
++        else
++            children.set(child, { key: child, name: child });
++    }
++
++    const folders = [...children.values()].sort((a, b) =>
++        a.name.localeCompare(b.name, undefined, { numeric: true }) || a.key.localeCompare(b.key));
++    if (!root) {
++        const totals = new Map<string, number>();
++        const occurrences = new Map<string, number>();
++        for (const folder of folders)
++            totals.set(folder.name, (totals.get(folder.name) ?? 0) + 1);
++        for (const folder of folders) {
++            if (totals.get(folder.name) === 1) continue;
++            const index = (occurrences.get(folder.name) ?? 0) + 1;
++            occurrences.set(folder.name, index);
++            folder.label = `${folder.name} (${index})`;
++        }
++    }
++    return { folders, items };
++}

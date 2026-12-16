@@ -117,6 +117,13 @@ int main(int argc, char *argv[])
 
     parser.process(*a);
 
+    const QString instanceProfile = qEnvironmentVariable("XTPLAYER_PROFILE");
+    if (qEnvironmentVariableIsSet("XTPLAYER_PROFILE") && !SettingsHandler::setInstanceProfile(instanceProfile)) {
+        qCritical("XTPLAYER_PROFILE must be 1 to 64 lowercase letters, digits, underscores or hyphens, beginning with a letter or digit.");
+        delete a;
+        return 1;
+    }
+
     if(parser.isSet(verboseOption)) {
         LogHandler::Info("Starting in verbose mode");
         LogHandler::setUserDebug(true);

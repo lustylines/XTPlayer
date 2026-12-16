@@ -74,32 +74,42 @@ jobs:
       # passes its artifact name, skip the local build - the shared xtp-web
       # artifact is already available to the flatpak job below. Standalone
       # runs (empty input) build locally, exactly as before.
+      - name: Checkout XTPlayer for the web library patch
+        if: ${{ inputs.web-bundle-artifact == '' }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.player-sha != '' && inputs.player-sha || inputs.player-branch }}
+          path: XTPlayer
       - name: Checkout XTEngine
         if: ${{ inputs.web-bundle-artifact == '' }}
         uses: actions/checkout@v4
         with:
           repository: jcfain/XTEngine
           ref: ${{ inputs.engine-branch }}
+          path: XTEngine
+      - name: Apply XTPlayer web library patch
+        if: ${{ inputs.web-bundle-artifact == '' }}
+        run: git -C XTEngine apply "$GITHUB_WORKSPACE/XTPlayer/patches/xtengine-web-library.patch"
       - name: Setup Node
         if: ${{ inputs.web-bundle-artifact == '' }}
         uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: 'npm'
-          cache-dependency-path: src/wwwsrc/package-lock.json
+          cache-dependency-path: XTEngine/src/wwwsrc/package-lock.json
       - name: Install npm deps
         if: ${{ inputs.web-bundle-artifact == '' }}
-        working-directory: src/wwwsrc
+        working-directory: XTEngine/src/wwwsrc
         run: npm ci
       - name: Build (production)
         if: ${{ inputs.web-bundle-artifact == '' }}
-        working-directory: src/wwwsrc
+        working-directory: XTEngine/src/wwwsrc
         run: |
           npm run set-version
           npx ng build --configuration production
       - name: Package bundle
         if: ${{ inputs.web-bundle-artifact == '' }}
-        run: tar -cJf xtp-web.tar.xz -C src/wwwsrc/dist/xtp-web/browser .
+        run: tar -cJf xtp-web.tar.xz -C XTEngine/src/wwwsrc/dist/xtp-web/browser .
       - name: Upload bundle
         if: ${{ inputs.web-bundle-artifact == '' }}
         uses: actions/upload-artifact@v4
@@ -121,7 +131,6 @@ jobs:
       - name: Checkout XTPlayer
         uses: actions/checkout@v4
         with:
-          repository: jcfain/XTPlayer
           ref: ${{ inputs.player-sha != '' && inputs.player-sha || inputs.player-branch }}
           path: XTPlayer
       - name: Verify version input matches the header
@@ -182,6 +191,8 @@ jobs:
           ref: ${{ inputs.player-sha != '' && inputs.player-sha || inputs.player-branch }}
       - name: Clone XTEngine (sibling layout, as the .pro files expect)
         run: git clone --depth 1 --branch ${{ inputs.engine-branch }} https://github.com/jcfain/XTEngine.git XTEngine
+      - name: Apply XTPlayer web library patch
+        run: git -C XTEngine apply ../patches/xtengine-web-library.patch
       - name: Install flatpak + jq
         run: |
           sudo apt-get update
