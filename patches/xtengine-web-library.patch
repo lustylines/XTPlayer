@@ -720,6 +720,18 @@ index af5f84a..eac5652 100644
        // Swap the item in place in its row. Rebuilding all rows here would
        // re-chunk the entire list and force the virtual scroller to re-diff
        // every row on each update message - the inner @for (track item.id)
+diff --git a/src/wwwsrc/src/app/middleware/api-injector.ts b/src/wwwsrc/src/app/middleware/api-injector.ts
+index 133b7e4..5751066 100644
+--- a/src/wwwsrc/src/app/middleware/api-injector.ts
++++ b/src/wwwsrc/src/app/middleware/api-injector.ts
+@@ -31,6 +31,7 @@ function convertDates(
+             convertDates(object[i], object, i);
+     } else if (typeof object === 'object') {
+             for (const key of Object.keys(object as Record<string, unknown>)) {
++                if (key === 'libraryFolder') continue; // Filesystem names may look like timestamps.
+             convertDates(
+                 (object as Record<string, unknown>)[key],
+                 object as Record<string, unknown>,
 diff --git a/src/wwwsrc/src/app/models/interfaces.ts b/src/wwwsrc/src/app/models/interfaces.ts
 index b8caa6e..db76b9d 100644
 --- a/src/wwwsrc/src/app/models/interfaces.ts
