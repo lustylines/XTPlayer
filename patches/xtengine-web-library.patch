@@ -1,8 +1,16 @@
 diff --git a/src/lib/handler/funscripthandler.cpp b/src/lib/handler/funscripthandler.cpp
-index 213b046..333c907 100644
+index 213b046..d57deb8 100644
 --- a/src/lib/handler/funscripthandler.cpp
 +++ b/src/lib/handler/funscripthandler.cpp
-@@ -316,6 +316,35 @@ void FunscriptHandler::parseScriptInfo(ScriptInfo& script)
+@@ -1,6 +1,7 @@
+ #include "funscripthandler.h"
+ 
+ #include <qmath.h>
++#include <algorithm>
+ #include "xmediastatehandler.h"
+ #include "../tool/file-util.h"
+ 
+@@ -316,6 +317,68 @@ void FunscriptHandler::parseScriptInfo(ScriptInfo& script)
      parseScriptInfo(json, script);
  }
  
@@ -12,27 +20,60 @@ index 213b046..333c907 100644
 +        return QFileInfo::exists(path) ? readScriptJson(path) : QJsonObject{};
 +    };
 +    bool hasActions = false;
-+    const auto count = [&hasActions](const QJsonObject &script) {
++    QList<QPair<qint64, int>> events;
++    const auto count = [&](const QJsonObject &script, int weight) {
 +        if (!script["actions"].isArray())
 +            return qsizetype{0};
 +        hasActions = true;
 +        QHash<qint64, int> actions;
 +        jsonToFunscript(script, actions);
++        for (auto it = actions.cbegin(); it != actions.cend(); ++it)
++            events.append({it.key(), weight});
 +        return actions.size();
 +    };
 +
 +    const auto main = readIfPresent(scriptBase + ".funscript");
 +    const auto channels = main[m_sfmaJSONObjectName].toObject();
-+    const auto linear = count(channels.contains("stroke") ? channels["stroke"].toObject() : main);
++    const auto linear = count(channels.contains("stroke") ? channels["stroke"].toObject() : main, 2);
 +    qsizetype other = 0;
 +    for (const auto &track : tracks) {
 +        const auto separate = readIfPresent(scriptBase + "." + track + ".funscript");
 +        // A standalone axis file takes precedence over that axis inside the main file.
-+        other += count(separate.isEmpty() ? channels[track].toObject() : separate);
++        other += count(separate.isEmpty() ? channels[track].toObject() : separate, 1);
 +    }
 +    if (!hasActions)
 +        return {};
-+    return {{"linear", qint64(linear)}, {"other", qint64(other)}};
++    // Use a sliding window so a burst across a clock boundary stays together.
++    std::sort(events.begin(), events.end());
++    // Bound the influence of a brief spike (including simultaneous axes).
++    // Ten seconds alone cannot reach even the amber threshold of 90.
++    constexpr int maxPerSecond = 8;
++    qint64 second = -1;
++    int remaining = 0;
++    for (auto &event : events) {
++        if (event.first / 1000 != second) {
++            second = event.first / 1000;
++            remaining = maxPerSecond;
++        }
++        event.second = qMin(remaining, event.second);
++        remaining -= event.second;
++    }
++    constexpr qint64 windowMs = 60000;
++    qsizetype left = 0;
++    qint64 running = 0, peak = 0, start = 0;
++    for (const auto &event : std::as_const(events)) {
++        running += event.second;
++        while (event.first - events.at(left).first >= windowMs)
++            running -= events.at(left++).second;
++        if (running > peak) {
++            peak = running;
++            start = events.at(left).first;
++        }
++    }
++    return {{"linear", qint64(linear)}, {"other", qint64(other)},
++            {"weighted", qint64(linear * 2 + other)}, {"peak", peak},
++            {"peakStartMs", start}, {"windowMs", windowMs},
++            {"lastMs", events.isEmpty() ? 0 : events.constLast().first}};
 +}
 +
  void FunscriptHandler::setFunscriptSettings(const Track& channelName, Funscript &funscript)
@@ -316,10 +357,10 @@ index 813425d..290ceb1 100644
      LibraryListItem27* findItemByName(const QString &value);
      LibraryListItem27* findItemByMediaPath(const QString &value);
 diff --git a/src/tests/t_funscripthandler.cpp b/src/tests/t_funscripthandler.cpp
-index 1fcc1e6..dbcb413 100644
+index 1fcc1e6..5dc5be5 100644
 --- a/src/tests/t_funscripthandler.cpp
 +++ b/src/tests/t_funscripthandler.cpp
-@@ -11,6 +11,40 @@
+@@ -11,6 +11,57 @@
  
  #include "lib/handler/funscripthandler.h"
  #include "lib/lookup/tcodechannellookup.h"
@@ -343,6 +384,8 @@ index 1fcc1e6..dbcb413 100644
 +    const auto counts = FunscriptHandler::countLibraryActions(base, {"twist", "roll"});
 +    QCOMPARE(counts["linear"].toInt(-1), 2);
 +    QCOMPARE(counts["other"].toInt(-1), 3);
++    QCOMPARE(counts["weighted"].toInt(), 7);
++    QCOMPARE(counts["peak"].toInt(), 7);
 +}
 +
 +void T_FunscriptHandler::countsLegacyAndEmptyScripts()
@@ -352,6 +395,21 @@ index 1fcc1e6..dbcb413 100644
 +    QCOMPARE(legacyCounts["linear"].toInt(-1), 2);
 +    QCOMPARE(legacyCounts["other"].toInt(-1), 0);
 +
++    // A short burst after a long pause straddles the 120-second boundary.
++    const QString burst = writeScript({{0, 0}, {119000, 50}, {121000, 0}, {123000, 50}, {179000, 0}});
++    const auto rates = FunscriptHandler::countLibraryActions(XFileUtil::getPathNoExtension(burst), {});
++    QCOMPARE(rates["weighted"].toInt(), 10);
++    QCOMPARE(rates["peak"].toInt(), 6);
++    QCOMPARE(rates["peakStartMs"].toInt(), 119000);
++    QCOMPARE(rates["lastMs"].toInt(), 179000);
++
++    QList<QPair<qint64, int>> spike;
++    for (int i = 0; i < 200; ++i)
++        spike.append({i * 50, i % 2 * 100});
++    const auto limited = FunscriptHandler::countLibraryActions(XFileUtil::getPathNoExtension(writeScript(spike)), {});
++    QCOMPARE(limited["weighted"].toInt(), 400);
++    QCOMPARE(limited["peak"].toInt(), 80);
++
 +    const auto empty = writeScript({});
 +    const auto emptyCounts = FunscriptHandler::countLibraryActions(XFileUtil::getPathNoExtension(empty), {});
 +    QCOMPARE(emptyCounts["linear"].toInt(-1), 0);
@@ -360,7 +418,7 @@ index 1fcc1e6..dbcb413 100644
  
  void T_FunscriptHandler::initTestCase()
  {
-@@ -475,4 +509,4 @@ void T_FunscriptHandler::readScriptJsonInvalidFile()
+@@ -475,4 +526,4 @@ void T_FunscriptHandler::readScriptJsonInvalidFile()
  
      QJsonObject json = FunscriptHandler::readScriptJson(path);
      QVERIFY(json.isEmpty());
@@ -388,26 +446,31 @@ index dc65ca7..e1bde70 100644
 \ No newline at end of file
 +#endif // T_FUNSCRIPTHANDLER_H
 diff --git a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.css b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.css
-index 4b0752c..b22251c 100644
+index 4b0752c..7c26565 100644
 --- a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.css
 +++ b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.css
-@@ -170,6 +170,15 @@
+@@ -170,6 +170,20 @@
      padding: 0;
      filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.8));
  }
++.media-thumb { container-type: inline-size; }
 +.media-thumb-badge--actions {
-+    top: 4px;
-+    left: 4px;
-+    max-width: calc(100% - 35px);
-+    padding: 4px 5px;
-+    font-size: 0.6875rem;
-+    font-weight: 600;
++    top: 3%;
++    left: 2%;
++    padding: 1.4% 2%;
++    font-size: clamp(10px, 4.7cqw, 24px);
++    font-weight: 700;
++    color: #fff;
++    background: #075c56;
++    border-radius: 0.4em;
 +    pointer-events: auto;
 +}
++.media-thumb-badge--actions.medium { background: #ffbf47; color: #201603; }
++.media-thumb-badge--actions.high { background: #b51e38; color: white; }
  .media-thumb-badge--alt {
      bottom: 4px;
      right: 4px;
-@@ -371,4 +380,4 @@
+@@ -371,4 +385,4 @@
  
  .media-item-playing .name {
      color: var(--media-item-playing-color);
@@ -415,24 +478,25 @@ index 4b0752c..b22251c 100644
 \ No newline at end of file
 +}
 diff --git a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.html b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.html
-index fc66ca5..4be0e66 100644
+index fc66ca5..953ff8a 100644
 --- a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.html
 +++ b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.html
-@@ -25,6 +25,13 @@
+@@ -25,6 +25,14 @@
      <div class="media-overlay">
        <span class="play-icon">&#9654;</span>
      </div>
 +    @if (actionCounts; as counts) {
-+      @let breakdown = (counts.linear | number) + ' stroke actions × ' + linearActionWeight + ' + ' + (counts.other | number) + ' other actions';
 +      <span class="media-thumb-badge media-thumb-badge--actions" role="img"
-+        [attr.aria-label]="'Weighted script actions. ' + breakdown" [title]="breakdown">
-+        {{ counts.linear * linearActionWeight + counts.other | number }} weighted actions
++        [class.medium]="counts.peak >= 90" [class.high]="counts.peak >= 180"
++        [attr.aria-label]="'Peak ' + counts.peak + ' weighted actions per minute. ' + counts.details"
++        [title]="counts.details">
++        Peak {{ counts.peak | number }}/min
 +      </span>
 +    }
      @if (hasWatched()) {
        <div class="media-thumb-badge media-thumb-badge--watched" title="Watched">
          <svg [style.width]="headerButtonIconDimension()" [style.height]="headerButtonIconDimension()">
-@@ -81,4 +88,4 @@
+@@ -81,4 +89,4 @@
  
  <ng-template #myLazyLoad let-item="item">
    <img [ngSrc]="getThumbPath(item)" fill [alt]="item.name" class="media-thumb-nail lazy" />
@@ -440,7 +504,7 @@ index fc66ca5..4be0e66 100644
 \ No newline at end of file
 +</ng-template> -->
 diff --git a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.ts b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.ts
-index acc34c4..441ee00 100644
+index acc34c4..98de64a 100644
 --- a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.ts
 +++ b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.ts
 @@ -1,7 +1,8 @@
@@ -469,17 +533,16 @@ index acc34c4..441ee00 100644
      templateUrl: './media-list-item.component.html',
      changeDetection: ChangeDetectionStrategy.Eager,
      styleUrl: './media-list-item.component.css'
-@@ -48,6 +50,9 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
+@@ -48,6 +50,8 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
    update = new EventEmitter<MediaItem>()
  
    altScripts: ScriptInfo[] = [];
 +  actionCounts: MediaActionCounts | null = null;
-+  readonly linearActionWeight = 2;
 +  private actionCountsSubscription?: Subscription;
    // All tags for the current item, and how many are hidden behind the "+<n>"
    // overflow badge (see computeVisibleTags()).
    tags: string[] = [];
-@@ -170,6 +175,7 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
+@@ -170,6 +174,7 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
      private overlayService: GenericOverlayService,
      private localSettingsService: LocalSettingsService,
      private mediaListService: MediaListService,
@@ -487,7 +550,7 @@ index acc34c4..441ee00 100644
      private settingsService: SettingsService
    ) {
      this.subscriptions.add(
-@@ -196,6 +202,13 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
+@@ -196,6 +201,13 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
    // item is updated in place) so re-derive item state whenever the input changes
    ngOnChanges(changes: SimpleChanges): void {
      if (changes['item'] && this.item) {
@@ -501,7 +564,7 @@ index acc34c4..441ee00 100644
        this.altScripts = [];
        this.filterAltScripts(this.item);
        this.tags = this.item.metaData?.tags ? [...this.item.metaData.tags] : [];
-@@ -301,6 +314,7 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
+@@ -301,6 +313,7 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
  
  
    ngOnDestroy(): void {
@@ -509,7 +572,7 @@ index acc34c4..441ee00 100644
      if (this.longPressTimer !== null) {
        clearTimeout(this.longPressTimer);
        this.longPressTimer = null;
-@@ -525,4 +539,4 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
+@@ -525,4 +538,4 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
          this.altScripts.push(x);
      });
    }
@@ -517,61 +580,80 @@ index acc34c4..441ee00 100644
 \ No newline at end of file
 +}
 diff --git a/src/wwwsrc/src/app/components/media-list/media-list.component.css b/src/wwwsrc/src/app/components/media-list/media-list.component.css
-index 8ab9f2c..c2b65b9 100644
+index 8ab9f2c..6335bbf 100644
 --- a/src/wwwsrc/src/app/components/media-list/media-list.component.css
 +++ b/src/wwwsrc/src/app/components/media-list/media-list.component.css
-@@ -115,6 +115,50 @@
+@@ -115,6 +115,69 @@
      justify-content: center;
  }
  
-+.library-navigation {
-+    padding: 6px 10px;
-+    display: grid;
-+    gap: 6px;
-+    font-size: 0.875rem;
-+}
 +
-+.library-breadcrumbs, .library-folders {
++.library-navigation {
++    padding: 8px;
++    font-size: 1.125rem;
++    color: #f5f7ff;
++    max-height: 42%;
++    overflow: auto;
++    flex-shrink: 0;
++}
++.library-navigation.folders-only { flex: 1; max-height: none; }
++.library-breadcrumbs {
 +    display: flex;
 +    align-items: center;
 +    flex-wrap: wrap;
-+    gap: 6px;
++    gap: 8px;
 +}
-+
-+.library-folders {
-+    margin: 0;
-+    padding: 0;
-+    list-style: none;
-+    max-height: 7rem;
-+    overflow-y: auto;
-+}
-+
 +.library-navigation button {
++    min-height: 52px;
++    min-width: 52px;
 +    max-width: 100%;
-+    padding: 5px 10px;
-+    border: 1px solid #5b6270;
-+    border-radius: 5px;
++    padding: 8px 16px;
++    border: 2px solid #485263;
++    border-radius: 12px;
 +    color: inherit;
-+    background: #222631;
++    background: #222936;
 +    font: inherit;
++    font-weight: 600;
 +    cursor: pointer;
 +    overflow-wrap: anywhere;
 +}
-+
-+.library-navigation button:hover,
 +.library-navigation button[aria-pressed="true"] {
-+    background: #41495c;
++    background: #254869;
++    border-color: #75bcff;
 +}
-+
-+.folder-current {
-+    font-weight: 600;
-+    overflow-wrap: anywhere;
++.library-navigation button:is(:hover, :focus-visible) {
++    background: #385676;
++    border-color: white;
 +}
-+
++.folder-current { font-weight: bold; overflow-wrap: anywhere; }
++.library-folders {
++    display: grid;
++    grid-template-columns: repeat(auto-fill, minmax(min(100%, 290px), 1fr));
++    gap: 10px;
++    margin: 10px 0 0;
++    padding: 0;
++    list-style: none;
++}
++.library-folders button {
++    width: 100%;
++    height: 100%;
++    display: flex;
++    align-items: center;
++    gap: 12px;
++    text-align: left;
++    padding: 8px;
++}
++.library-folders img {
++    width: 32%;
++    aspect-ratio: 16/9;
++    object-fit: cover;
++    border-radius: 7px;
++}
++.library-folders small { margin-left: auto; padding: 6px; color: #b7dcff; }
  /* Full screen overlay: the media list view is re-parented into the video
     container (the full screen element) and slides up as a full-width bottom
     sheet that covers the entire video (including the controls) while open.
-@@ -164,4 +208,4 @@
+@@ -164,4 +227,4 @@
  
  .media-list-status-text {  
    font-size: 1.3em;
@@ -579,20 +661,28 @@ index 8ab9f2c..c2b65b9 100644
 \ No newline at end of file
 +}
 diff --git a/src/wwwsrc/src/app/components/media-list/media-list.component.html b/src/wwwsrc/src/app/components/media-list/media-list.component.html
-index db48c26..6171de4 100644
+index db48c26..d1372a5 100644
 --- a/src/wwwsrc/src/app/components/media-list/media-list.component.html
 +++ b/src/wwwsrc/src/app/components/media-list/media-list.component.html
-@@ -8,7 +8,34 @@
+@@ -8,7 +8,48 @@
         item, so it pushes the list down by its own height). Empty (zero height)
         when the suggestions are in their normal grid position. -->
    <div #suggestionsHost class="suggestions-host"></div>
 -  @if (noMedia()) {
 +  @if (mediaListService.foldersAvailable) {
-+    <nav class="library-navigation" aria-label="Media library">
++    <nav class="library-navigation" [class.folders-only]="noMedia()" aria-label="Media library">
 +      <div class="library-breadcrumbs">
 +        <button type="button" [attr.aria-pressed]="!mediaListService.folderPath" (click)="selectFolder()">All media</button>
 +        <button type="button" [attr.aria-pressed]="!!mediaListService.folderPath" (click)="selectFolder([])">Folders</button>
++        <button type="button" aria-label="Smaller thumbnails" (click)="resizeTiles(-50)">−</button>
++        <button type="button" aria-label="Larger thumbnails" (click)="resizeTiles(50)">+</button>
 +        @if (mediaListService.folderPath; as path) {
++          @if (path.length && mediaListService.childFolders.length) {
++            <button type="button" [attr.aria-pressed]="mediaListService.includeSubfolders"
++              (click)="mediaListService.includeSubfolders = !mediaListService.includeSubfolders; selectFolder(path)">
++              {{ mediaListService.includeSubfolders ? '✓ Include subfolders' : 'Direct files only' }}
++            </button>
++          }
 +          @for (folder of path; track $index; let last = $last) {
 +            <span aria-hidden="true">/</span>
 +            @if (last) {
@@ -607,7 +697,13 @@ index db48c26..6171de4 100644
 +        @if (mediaListService.childFolders.length) {
 +          <ul class="library-folders">
 +            @for (folder of mediaListService.childFolders; track folder.key) {
-+              <li><button type="button" (click)="selectFolder([...path, folder])">{{ folder.label || folder.name }}</button></li>
++              <li><button type="button" (click)="selectFolder([...path, folder])">
++                @if (folder.cover; as cover) {
++                  <img loading="lazy" [src]="folderThumb(cover, cover.animatedThumb)" alt="">
++                }
++                <span>{{ folder.label || folder.name }}</span>
++                <small aria-hidden="true">{{ folder.count }}</small>
++              </button></li>
 +            }
 +          </ul>
 +        }
@@ -618,7 +714,7 @@ index db48c26..6171de4 100644
      <div id="noMedia" class="media-list-status"><span class="media-list-status-text">No media found</span></div>
    }
    @if (mediaLoading) {
-@@ -17,7 +44,6 @@
+@@ -17,7 +58,6 @@
        <div style="padding-top: 10px;">{{mediaLoadingStatus}}</div>
      </div>
    }
@@ -626,7 +722,7 @@ index db48c26..6171de4 100644
      <cdk-virtual-scroll-viewport #mediaListContainer class="media-list" [itemSize]="rowHeight" [minBufferPx]="rowHeight * 4" [maxBufferPx]="rowHeight * 8">
        <div *cdkVirtualFor="let row of rows; trackBy: trackRow" class="media-row">
            @for (item of row; track item.id) {
-@@ -38,5 +64,4 @@
+@@ -38,5 +78,4 @@
            }
          </div>
      </cdk-virtual-scroll-viewport>
@@ -635,18 +731,19 @@ index db48c26..6171de4 100644
 \ No newline at end of file
 +</div>
 diff --git a/src/wwwsrc/src/app/components/media-list/media-list.component.ts b/src/wwwsrc/src/app/components/media-list/media-list.component.ts
-index af5f84a..eac5652 100644
+index af5f84a..1d7dce2 100644
 --- a/src/wwwsrc/src/app/components/media-list/media-list.component.ts
 +++ b/src/wwwsrc/src/app/components/media-list/media-list.component.ts
-@@ -12,6 +12,7 @@ import { MediaService } from '../../services/media.service';
+@@ -12,6 +12,8 @@ import { MediaService } from '../../services/media.service';
  import { MediaListOverlayService } from '../../services/media-list-overlay.service';
  import { SuggestionsOverlayService } from '../../services/suggestions-overlay.service';
  import { Roles } from '../../models/enums';
++import { getMediaThumbPath } from '../../utils/utils';
 +import { MediaFolderCrumb } from '../../utils/media-folders';
  
  @Component({
      selector: 'app-media-list',
-@@ -105,7 +106,7 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+@@ -105,7 +107,7 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
      private localSettingsService: LocalSettingsService,
      private messageHandlerService: MessageHandlerService,
      private videoService: VideoService,
@@ -655,7 +752,7 @@ index af5f84a..eac5652 100644
      private mediaListOverlayService: MediaListOverlayService,
      private suggestionsOverlayService: SuggestionsOverlayService,
      private elementRef: ElementRef<HTMLElement>
-@@ -248,13 +249,6 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+@@ -248,15 +250,9 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
      return row && row.length ? `${row[0].id}:${this.columns}` : index;
    };
  
@@ -668,8 +765,11 @@ index af5f84a..eac5652 100644
 -
    private buildRows() {
      const containerWidth = this.mediaListContainer?.elementRef.nativeElement.clientWidth || window.innerWidth;
++    this.setDimensions();
      const itemWidth = this.widthInt + 10; // .media-item margin 5px each side
-@@ -273,18 +267,17 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+     const columns = Math.max(1, Math.floor(containerWidth / itemWidth));
+     // The rows depend only on the column count and the list order, so if
+@@ -273,18 +269,17 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
        rows.push(this.mediaList.slice(i, i + columns));
      }
      this.rows = rows;
@@ -690,10 +790,16 @@ index af5f84a..eac5652 100644
          return false;
        }
      }
-@@ -341,6 +334,11 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+@@ -341,6 +336,17 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
      return this.mediaList?.length == 0;
    }
  
++  readonly folderThumb = getMediaThumbPath;
++
++  resizeTiles(delta: number) {
++    this.localSettingsService.setThumbSize(Math.min(525, Math.max(100, this.mediaListService.thumbSize + delta)));
++  }
++
 +  selectFolder(path?: MediaFolderCrumb[]): void {
 +    this.mediaListService.selectFolder(path);
 +    this.mediaListContainer?.scrollToIndex(0);
@@ -702,7 +808,17 @@ index af5f84a..eac5652 100644
    onItemClick(item: MediaItem) {
      this.videoService.playVideo(item);
      // Selecting a video closes the full screen media sheet so the new video is
-@@ -379,12 +377,13 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+@@ -356,7 +362,8 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+   }
+ 
+   getThumbSize(): number {
+-    return this.mediaListService.thumbSize;
++    const available = this.mediaListContainer?.elementRef.nativeElement.clientWidth || window.innerWidth;
++    return Math.min(this.mediaListService.thumbSize, Math.max(50, (available - 12) / (0.78 * 16 / 9)));
+   }
+ 
+   updateMetadata(item: MediaItem) {
+@@ -379,12 +386,13 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
  
    private updateItem(item: MediaItem)
    {
@@ -733,7 +849,7 @@ index 133b7e4..5751066 100644
                  (object as Record<string, unknown>)[key],
                  object as Record<string, unknown>,
 diff --git a/src/wwwsrc/src/app/models/interfaces.ts b/src/wwwsrc/src/app/models/interfaces.ts
-index b8caa6e..db76b9d 100644
+index b8caa6e..11833c3 100644
 --- a/src/wwwsrc/src/app/models/interfaces.ts
 +++ b/src/wwwsrc/src/app/models/interfaces.ts
 @@ -21,6 +21,8 @@ export interface MediaItem {
@@ -745,27 +861,42 @@ index b8caa6e..db76b9d 100644
      subtitle: string;
      subtitleRelative: string;
      script: string;
-@@ -48,6 +50,11 @@ export interface MediaItem {
+@@ -48,6 +50,13 @@ export interface MediaItem {
      metaData: MediaItemMetaData;
  }
  
 +export interface MediaActionCounts {
 +    linear: number;
 +    other: number;
++    peak: number;
++    details: string;
 +}
 +
  // When adding dates, make sure to add it to utils.ts convertMediaItemDates
  // As well for websocket transmition 
  export interface MediaItemMetaData {
-@@ -336,4 +343,4 @@ export interface XTPWebMediaState {
+@@ -336,4 +345,4 @@ export interface XTPWebMediaState {
      currentTime: number;
      duration: number;
      playbackSpeed: number;
 -}
 \ No newline at end of file
 +}
+diff --git a/src/wwwsrc/src/app/services/local-settings.service.ts b/src/wwwsrc/src/app/services/local-settings.service.ts
+index 0831084..9fed24b 100644
+--- a/src/wwwsrc/src/app/services/local-settings.service.ts
++++ b/src/wwwsrc/src/app/services/local-settings.service.ts
+@@ -22,7 +22,7 @@ export class LocalSettingsService {
+     private showSubject = new BehaviorSubject<ShowMode>(this.showDefault);
+     show$: Observable<ShowMode> = this.showSubject.asObservable();
+ 
+-    readonly thumbSizeDefault = 200;
++    readonly thumbSizeDefault = 300;
+     private thumbSizeKey = "thumbSize";
+     private thumbSizeSubject = new BehaviorSubject<number>(this.thumbSizeDefault);
+     thumbSize$: Observable<number> = this.thumbSizeSubject.asObservable();
 diff --git a/src/wwwsrc/src/app/services/media-list-service.ts b/src/wwwsrc/src/app/services/media-list-service.ts
-index 82342cf..136c112 100644
+index 82342cf..0823646 100644
 --- a/src/wwwsrc/src/app/services/media-list-service.ts
 +++ b/src/wwwsrc/src/app/services/media-list-service.ts
 @@ -8,6 +8,7 @@ import { LocalSettingsService } from "./local-settings.service";
@@ -786,11 +917,12 @@ index 82342cf..136c112 100644
          this.mediaListSubject.next(list);
          this.applyFilterAndSort();
      }
-@@ -95,6 +99,26 @@ export class MediaListService {
+@@ -95,6 +99,27 @@ export class MediaListService {
      sortBy: SortMode = this.localSettingsService.sortDefault;
      show: ShowMode = this.localSettingsService.showDefault;
      thumbSize: number = this.localSettingsService.thumbSizeDefault;
 +    foldersAvailable = false;
++    includeSubfolders = true;
 +    folderPath?: MediaFolderCrumb[];
 +    childFolders: MediaFolderCrumb[] = [];
 +    private filteredList: MediaItem[] = [];
@@ -806,14 +938,14 @@ index 82342cf..136c112 100644
 +            this.mediaListDisplayedSubject.next(this.filteredList);
 +            return;
 +        }
-+        const view = browseMediaFolders(this.filteredList, this.folderPath);
++        const view = browseMediaFolders(this.filteredList, this.folderPath, this.includeSubfolders);
 +        this.childFolders = view.folders;
 +        this.mediaListDisplayedSubject.next(view.items);
 +    }
  
      private selectedTags: string[] = [];
      private shufflePlayMode: boolean = false;
-@@ -312,7 +336,8 @@ export class MediaListService {
+@@ -312,7 +337,8 @@ export class MediaListService {
  
          // Cancelable: abort emission if a newer call started
          if (this.filterAndSortGeneration !== gen) return;
@@ -824,7 +956,7 @@ index 82342cf..136c112 100644
  
      // //https://stackoverflow.com/questions/2450954/how-to-randomize-shuffle-a-javascript-array
 diff --git a/src/wwwsrc/src/app/services/media.service.ts b/src/wwwsrc/src/app/services/media.service.ts
-index aa436c3..696cdb5 100644
+index aa436c3..4f69b51 100644
 --- a/src/wwwsrc/src/app/services/media.service.ts
 +++ b/src/wwwsrc/src/app/services/media.service.ts
 @@ -1,7 +1,7 @@
@@ -846,15 +978,24 @@ index aa436c3..696cdb5 100644
    constructor(
      private http: HttpClient,
      private appState: AppStateService,
-@@ -24,6 +26,19 @@ export class MediaService {
+@@ -24,6 +26,28 @@ export class MediaService {
      return this.http.get<any>('/media');
    }
  
 +  getActionCounts(item: MediaItem): Observable<MediaActionCounts | null> {
 +    let counts = this.actionCounts.get(item);
 +    if (!counts) {
-+      counts = this.http.get<Partial<MediaActionCounts>>('/media-action-counts', { params: { id: item.id } }).pipe(
-+        map(({ linear, other }) => typeof linear === 'number' && typeof other === 'number' ? { linear, other } : null),
++      counts = this.http.get<{ linear: number; other: number; peak: number; peakStartMs: number;
++        windowMs: number; weighted: number; lastMs: number }>('/media-action-counts', { params: { id: item.id } }).pipe(
++        map(({ linear, other, peak, peakStartMs, windowMs, weighted, lastMs }) => {
++          if (!Number.isFinite(peak)) return null;
++          const duration = item.duration && item.duration > 0 ? item.duration : 0;
++          const start = Math.min(peakStartMs, Math.max(0, (duration || lastMs) - windowMs));
++          const time = Math.floor(start / 60000) + ':' + String(Math.floor(start / 1000) % 60).padStart(2, '0');
++          const average = duration ? ' · Average ' + Math.round(weighted * 60000 / duration) + '/min' : '';
++          const details = 'Busiest minute at ' + time + average + ' · ' + linear + ' stroke actions ×2 + ' + other + ' other actions · Peak capped at 8 weighted actions/sec';
++          return { linear, other, peak, details };
++        }),
 +        catchError(() => of(null)),
 +        shareReplay({ bufferSize: 1, refCount: true }),
 +      );
@@ -866,7 +1007,7 @@ index aa436c3..696cdb5 100644
    loadMediaList(): void {
      this.http.get<any>('/media').subscribe({
        next: (response) => {
-@@ -81,4 +96,4 @@ export class MediaService {
+@@ -81,4 +105,4 @@ export class MediaService {
    toggleShufflePlay(): void {
      this.appState.setShufflePlayMode(!this.appState.shufflePlayMode);
    }
@@ -875,19 +1016,21 @@ index aa436c3..696cdb5 100644
 +}
 diff --git a/src/wwwsrc/src/app/utils/media-folders.ts b/src/wwwsrc/src/app/utils/media-folders.ts
 new file mode 100644
-index 0000000..991628a
+index 0000000..a33d24a
 --- /dev/null
 +++ b/src/wwwsrc/src/app/utils/media-folders.ts
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,48 @@
 +import type { MediaItem } from '../models/interfaces';
 +
 +export interface MediaFolderCrumb {
 +    key: string;
 +    name: string;
 +    label?: string;
++    count?: number;
++    cover?: MediaItem;
 +}
 +
-+export function browseMediaFolders(list: MediaItem[], path: MediaFolderCrumb[]): { folders: MediaFolderCrumb[]; items: MediaItem[] } {
++export function browseMediaFolders(list: MediaItem[], path: MediaFolderCrumb[], recursive = true): { folders: MediaFolderCrumb[]; items: MediaItem[] } {
 +    const items: MediaItem[] = [];
 +    const children = new Map<string, MediaFolderCrumb>();
 +    const [root, ...ancestors] = path;
@@ -896,18 +1039,17 @@ index 0000000..991628a
 +        if (!location) continue;
 +
 +        const { rootId, rootName, folders } = location;
-+        if (!root) {
-+            children.set(rootId, { key: rootId, name: rootName });
-+            continue;
-+        }
-+        if (root.key !== rootId || !ancestors.every((part, index) => part.key === folders[index]))
++        if (root && (root.key !== rootId || !ancestors.every((part, index) => part.key === folders[index])))
 +            continue;
 +
-+        const child = folders[ancestors.length];
-+        if (child === undefined)
++        const child = root ? folders[ancestors.length] : rootId;
++        if (root && (recursive || child === undefined))
 +            items.push(item);
-+        else
-+            children.set(child, { key: child, name: child });
++        if (child === undefined) continue;
++        const folder = children.get(child) ?? { key: child, name: root ? child : rootName };
++        folder.count = (folder.count ?? 0) + 1;
++        if (!folder.cover?.thumbFileExists) folder.cover = item;
++        children.set(child, folder);
 +    }
 +
 +    const folders = [...children.values()].sort((a, b) =>
