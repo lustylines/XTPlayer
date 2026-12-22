@@ -81,9 +81,11 @@ Choose **Folders** and open a creator or tier to see every matching video below 
 
 The thumbnail badge shows **linear actions per active minute** for the default script. Each stroke-axis action counts once. The average includes every five-second section containing at least one linear action and skips empty sections. For example, a minute at 60 actions/min, two minutes of silence and a minute at 240 actions/min give **150/min**.
 
-Teal means under 90, amber means 90–179 and red means 180 or more. Under 30 active seconds the badge is gray because a short burst can give a misleading rate. Hover for the action count and active time.
+The badge shifts continuously from blue through teal, green, gold, orange, red and magenta to purple at 280/min. Under 30 active seconds the badge is gray because a short burst can give a misleading rate. Hover for the action count and active time.
 
-The external player leaves the space above the library free of the script heatmap. The equalizer button still opens channel status on demand.
+The top toolbar keeps the library in view. During external playback, open **Player** for controls or **Similar** for suggestions. On narrower screens, **•••** reveals the extra tools.
+
+The bottom **↑10%** button sends a single Home command with linear set to 10% of its live range. Other axes use their normal Home targets. The original Home button is unchanged. Check your device orientation before use. Pause playback first if you want the position to hold, since subsequent script commands can override it.
 
 **Similar** uses shared tags (rarer tags count more), shared title words and the creator field. It shuffles groups of ten and fills in with random picks when fewer than ten videos match.
 

@@ -270,6 +270,66 @@ index f75bd7f..56c6e93 100644
      static bool m_isAppImage;
      static QString m_appimageMountDir;
      static QMap<QString, QVariant> m_changedSettings;
+diff --git a/src/lib/handler/tcodehandler.cpp b/src/lib/handler/tcodehandler.cpp
+index 243b597..1941998 100644
+--- a/src/lib/handler/tcodehandler.cpp
++++ b/src/lib/handler/tcodehandler.cpp
+@@ -319,7 +319,7 @@ QString TCodeHandler::getRunningHome()
+     return tcode;
+ }
+ 
+-QString TCodeHandler::getAllHome()
++QString TCodeHandler::getAllHome(int strokePercent)
+ {
+     QString tcode;
+     auto axisKeys = TCodeChannelLookup::getChannels();
+@@ -328,6 +328,13 @@ QString TCodeHandler::getAllHome()
+         auto channel = TCodeChannelLookup::getChannel(axis);
+         if(channel->Type == ChannelType::HalfOscillate || channel->Type == ChannelType::None )
+             continue;
++        if (axis == TCodeChannelLookup::Stroke() && strokePercent >= 0 && strokePercent <= 100) {
++            const int position = calculateRange(axis.toUtf8().constData(), strokePercent);
++            if (!tcode.isEmpty())
++                tcode += " ";
++            tcode += channel->Channel + QString::number(position).rightJustified(SettingsHandler::getTCodePadding(), '0') + "S1000";
++            continue;
++        }
+         getChannelHome(channel, tcode);
+     }
+     return tcode;
+diff --git a/src/lib/handler/tcodehandler.h b/src/lib/handler/tcodehandler.h
+index c773759..b2872a5 100644
+--- a/src/lib/handler/tcodehandler.h
++++ b/src/lib/handler/tcodehandler.h
+@@ -20,7 +20,7 @@ public:
+     QString funscriptToTCode(QMap<QString, std::shared_ptr<FunscriptAction>> actions, qint64 referenceTime, bool paused = false);
+     int calculateRange(const char* channel, int rawValue);
+     QString getRunningHome();
+-    QString getAllHome();
++    QString getAllHome(int strokePercent = -1);
+     QString getSwitchedHome();
+     QString getChannelHome(QString channel);
+     QString getDelayedActions(qint64 referenceTime);
+diff --git a/src/lib/handler/websockethandler.cpp b/src/lib/handler/websockethandler.cpp
+index 66a65de..7769010 100644
+--- a/src/lib/handler/websockethandler.cpp
++++ b/src/lib/handler/websockethandler.cpp
+@@ -1,4 +1,5 @@
+ #include "websockethandler.h"
++#include "tcodehandler.h"
+ #include "settingshandler.h"
+ #include <QAbstractSocket>
+ #include <QDateTime>
+@@ -149,6 +150,9 @@ void WebSocketHandler::processTextMessage(QString message)
+     if (command == "ping") {
+         // Client keep-alive; reply so the client knows the server is alive.
+         sendCommand("pong", QString(), client);
++    } else if (command == "homeStrokeTen") {
++        TCodeHandler handler;
++        emit tcode(handler.getAllHome(10));
+     } else if (command == "tcode") {
+         QString commandMessage = json["message"].toString();
+         emit tcode(commandMessage);
 diff --git a/src/lib/tool/medialibrarycache.cpp b/src/lib/tool/medialibrarycache.cpp
 index e9aaa15..3a25950 100644
 --- a/src/lib/tool/medialibrarycache.cpp
@@ -398,6 +458,175 @@ index dc65ca7..e1bde70 100644
 -#endif // T_FUNSCRIPTHANDLER_H
 \ No newline at end of file
 +#endif // T_FUNSCRIPTHANDLER_H
+diff --git a/src/tests/t_tcodehandler.cpp b/src/tests/t_tcodehandler.cpp
+index fe5a78f..667419e 100644
+--- a/src/tests/t_tcodehandler.cpp
++++ b/src/tests/t_tcodehandler.cpp
+@@ -14,6 +14,23 @@ void T_TCodeHandler::initTestCase()
+     TCodeChannelLookup::resetLiveXRange();
+ }
+ 
++void T_TCodeHandler::homeStrokeTen()
++{
++    TCodeHandler handler;
++    const auto normal = handler.getAllHome();
++    const auto stroke = handler.getChannelHome(TCodeChannelLookup::Stroke());
++    QVERIFY(!stroke.isEmpty());
++    QString expected = normal;
++    expected.replace(stroke, "L01000S1000");
++    QCOMPARE(handler.getAllHome(10), expected);
++    QCOMPARE(handler.getAllHome(), normal);
++    TCodeChannelLookup::setLiveXRangeMin(2000);
++    TCodeChannelLookup::setLiveXRangeMax(8000);
++    const auto limited = handler.getAllHome(10);
++    TCodeChannelLookup::resetLiveXRange();
++    QCOMPARE(limited, expected.replace("L01000S1000", "L02600S1000"));
++}
++
+ std::shared_ptr<FunscriptAction> T_TCodeHandler::makeAction(int pos, int interval,
+                                                             int lastPos, qint64 lastAt,
+                                                             int curPos, qint64 curAt,
+diff --git a/src/tests/t_tcodehandler.h b/src/tests/t_tcodehandler.h
+index 0e79983..fd79425 100644
+--- a/src/tests/t_tcodehandler.h
++++ b/src/tests/t_tcodehandler.h
+@@ -21,6 +21,7 @@ class T_TCodeHandler : public QObject
+ 
+ private slots:
+     void initTestCase();
++    void homeStrokeTen();
+ 
+     // L0 + 4-digit position + I<interval> + G<gradient>.
+     void basicCommandFormat();
+diff --git a/src/wwwsrc/src/app/app.component.css b/src/wwwsrc/src/app/app.component.css
+index 74fee64..34e3d06 100644
+--- a/src/wwwsrc/src/app/app.component.css
++++ b/src/wwwsrc/src/app/app.component.css
+@@ -178,3 +178,16 @@ app-media-list {
+ app-script-status {
+   width: 50vw;
+ }
++
++.app-content .tools-hidden { display: none; }
++.player-tool {
++    min-height: 44px;
++    padding: 0 12px;
++    border: 1px solid #53667c;
++    background: #283140;
++    color: white;
++    border-radius: 10px;
++    font: 600 16px Arial;
++    cursor: pointer;
++}
++.player-tool:hover, .player-tool[aria-expanded="true"] { background: #285880; }
+diff --git a/src/wwwsrc/src/app/app.component.html b/src/wwwsrc/src/app/app.component.html
+index bc53145..0e6779e 100644
+--- a/src/wwwsrc/src/app/app.component.html
++++ b/src/wwwsrc/src/app/app.component.html
+@@ -22,15 +22,20 @@
+          instance that only shows while full screen, where it is the media
+          sheet's header - both share their UI state via
+          MediaToolbarStateService. -->
+-    <app-media-toolbar class="app-toolbar" [class.app-toolbar-hidden]="isFullScreen"></app-media-toolbar>
++    <app-media-toolbar class="app-toolbar" [class.app-toolbar-hidden]="isFullScreen">
++      @if (externalStreaming && suggestions.playingItemId) {
++        <button class="player-tool" [attr.aria-expanded]="playerToolsOpen" (click)="playerToolsOpen = !playerToolsOpen">Player</button>
++        <button class="player-tool" [attr.aria-expanded]="suggestions.expanded" (click)="suggestions.expanded = !suggestions.expanded">Similar</button>
++      }
++    </app-media-toolbar>
+ 
+     @if (externalStreaming) {
+-      <app-external-player></app-external-player>
++      <app-external-player [class.tools-hidden]="!playerToolsOpen"></app-external-player>
+     } @else {
+       <app-video-player></app-video-player>
+     }
+ 
+-    <app-video-suggestions></app-video-suggestions>
++    <app-video-suggestions #suggestions [class.tools-hidden]="externalStreaming && !suggestions.expanded"></app-video-suggestions>
+ 
+     <div class="app-body">
+       <ng-container #mediaListHost>
+diff --git a/src/wwwsrc/src/app/app.component.ts b/src/wwwsrc/src/app/app.component.ts
+index 9a29c26..7e9375e 100644
+--- a/src/wwwsrc/src/app/app.component.ts
++++ b/src/wwwsrc/src/app/app.component.ts
+@@ -72,6 +72,7 @@ export class AppComponent implements OnInit {
+   // instead of the in-page video player, so the compact external player
+   // component replaces the video player in the layout.
+   externalStreaming = false;
++  playerToolsOpen = false;
+   // True while a video is on screen. Drives the landscape split layout:
+   // with no video the media list takes the full width, and a playing video
+   // pushes the media list into a narrower column.
+diff --git a/src/wwwsrc/src/app/components/app-footer/app-footer.component.css b/src/wwwsrc/src/app/components/app-footer/app-footer.component.css
+index d831df3..6037f98 100644
+--- a/src/wwwsrc/src/app/components/app-footer/app-footer.component.css
++++ b/src/wwwsrc/src/app/components/app-footer/app-footer.component.css
+@@ -7,7 +7,7 @@
+ }
+ 
+ .footerSection {
+-    flex-basis: 33%;
++    flex: 0 1 auto;
+ }
+ 
+ /* Backend/long process progress, centred above the footer toolbar.
+diff --git a/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.css b/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.css
+index 6c9fafa..6eaa276 100644
+--- a/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.css
++++ b/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.css
+@@ -26,6 +26,19 @@
+     }
+ }
+ 
++.home-ten.icon-button {
++    width: auto;
++    min-width: 82px;
++    min-height: 40px;
++    padding: 0 10px;
++    gap: 5px;
++    border-radius: 20px;
++    background: #a4d5ff;
++    color: #0e2238;
++    font: bold 15px Arial;
++}
++.home-ten:hover { outline: 2px solid white; }
++
+ .device-status-disconnected {
+     background-color: crimson;
+     color: black;
+diff --git a/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.html b/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.html
+index 7cc83ed..34fc0db 100644
+--- a/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.html
++++ b/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.html
+@@ -30,6 +30,10 @@
+ <button  title="Send TCode home" name="deviceHomeButton" class="icon-button icon-button--group" (click)="sendDeviceHome()">
+     <svg class="buttonImage" name="deviceHomeButtonImage"><use href="#home"></use></svg>
+ </button>
++<button type="button" title="Home all axes with linear at 10%" aria-label="Home all axes with linear at 10%"
++    name="deviceHomeTenButton" class="icon-button icon-button--group home-ten" (click)="homeStrokeTen()">
++    <svg class="buttonImage"><use href="#home"></use></svg>↑10%
++</button>
+ @if(!getDeviceLinkHidden()) {
+ <a [href]="getDeviceLink()" target="_blank">TCode device settings</a>
+ }
+\ No newline at end of file
+diff --git a/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.ts b/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.ts
+index 7d88c91..66c4f5e 100644
+--- a/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.ts
++++ b/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.ts
+@@ -81,6 +81,10 @@ export class OutputDeviceToolsComponent implements OnInit {
+     }
+   }
+ 
++  homeStrokeTen() {
++    this.websocketService.send('homeStrokeTen');
++  }
++
+   sendDeviceHome() {
+     this.websocketService.sendDeviceHome();
+   }
 diff --git a/src/wwwsrc/src/app/components/external-player/external-player.component.css b/src/wwwsrc/src/app/components/external-player/external-player.component.css
 index 0ae198c..9a90bd2 100644
 --- a/src/wwwsrc/src/app/components/external-player/external-player.component.css
@@ -647,10 +876,10 @@ index 6552ce5..b3e0456 100644
  }
 \ No newline at end of file
 diff --git a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.css b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.css
-index 4b0752c..92b83dc 100644
+index 4b0752c..b81b28b 100644
 --- a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.css
 +++ b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.css
-@@ -170,6 +170,21 @@
+@@ -170,6 +170,18 @@
      padding: 0;
      filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.8));
  }
@@ -666,13 +895,10 @@ index 4b0752c..92b83dc 100644
 +    border-radius: 0.4em;
 +    pointer-events: auto;
 +}
-+.media-thumb-badge--actions.short-sample { background: #414755; }
-+.media-thumb-badge--actions.medium { background: #ffbf47; color: #201603; }
-+.media-thumb-badge--actions.high { background: #b51e38; color: white; }
  .media-thumb-badge--alt {
      bottom: 4px;
      right: 4px;
-@@ -371,4 +386,4 @@
+@@ -371,4 +383,4 @@
  
  .media-item-playing .name {
      color: var(--media-item-playing-color);
@@ -680,18 +906,16 @@ index 4b0752c..92b83dc 100644
 \ No newline at end of file
 +}
 diff --git a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.html b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.html
-index fc66ca5..ff0c771 100644
+index fc66ca5..eb68a95 100644
 --- a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.html
 +++ b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.html
-@@ -25,6 +25,16 @@
+@@ -25,6 +25,14 @@
      <div class="media-overlay">
        <span class="play-icon">&#9654;</span>
      </div>
 +    @if (actionCounts; as counts) {
 +      <span class="media-thumb-badge media-thumb-badge--actions" role="img"
-+        [class.medium]="counts.activeMs >= 30000 && counts.perMinute >= 90"
-+        [class.high]="counts.activeMs >= 30000 && counts.perMinute >= 180"
-+        [class.short-sample]="counts.activeMs < 30000"
++        [style.background-color]="intensityColor"
 +        [attr.aria-label]="counts.perMinute + ' linear actions per active minute'"
 +        [title]="counts.linear + ' linear actions in ' + counts.activeMs / 1000 + ' active seconds'">
 +        {{ counts.perMinute | number }}/min
@@ -700,7 +924,7 @@ index fc66ca5..ff0c771 100644
      @if (hasWatched()) {
        <div class="media-thumb-badge media-thumb-badge--watched" title="Watched">
          <svg [style.width]="headerButtonIconDimension()" [style.height]="headerButtonIconDimension()">
-@@ -81,4 +91,4 @@
+@@ -81,4 +89,4 @@
  
  <ng-template #myLazyLoad let-item="item">
    <img [ngSrc]="getThumbPath(item)" fill [alt]="item.name" class="media-thumb-nail lazy" />
@@ -708,7 +932,7 @@ index fc66ca5..ff0c771 100644
 \ No newline at end of file
 +</ng-template> -->
 diff --git a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.ts b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.ts
-index acc34c4..98de64a 100644
+index acc34c4..b1c65a6 100644
 --- a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.ts
 +++ b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.ts
 @@ -1,7 +1,8 @@
@@ -737,16 +961,27 @@ index acc34c4..98de64a 100644
      templateUrl: './media-list-item.component.html',
      changeDetection: ChangeDetectionStrategy.Eager,
      styleUrl: './media-list-item.component.css'
-@@ -48,6 +50,8 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
+@@ -48,6 +50,19 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
    update = new EventEmitter<MediaItem>()
  
    altScripts: ScriptInfo[] = [];
 +  actionCounts: MediaActionCounts | null = null;
++  intensityColor = '';
++
++  private intensityShade(rate: number): string {
++    // Continuous transitions from blue through teal, green, gold, orange, red and purple.
++    const stops = [[32, 90, 163], [0, 112, 121], [38, 121, 62], [143, 102, 0],
++                   [182, 71, 0], [190, 28, 54], [155, 22, 111], [108, 42, 159]];
++    const step = Math.min(rate / 40, stops.length - 1);
++    const index = Math.min(Math.floor(step), stops.length - 2);
++    const rgb = stops[index].map((start, i) => Math.round(start + (stops[index + 1][i] - start) * (step - index)));
++    return 'rgb(' + rgb.join(',') + ')';
++  }
 +  private actionCountsSubscription?: Subscription;
    // All tags for the current item, and how many are hidden behind the "+<n>"
    // overflow badge (see computeVisibleTags()).
    tags: string[] = [];
-@@ -170,6 +174,7 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
+@@ -170,6 +185,7 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
      private overlayService: GenericOverlayService,
      private localSettingsService: LocalSettingsService,
      private mediaListService: MediaListService,
@@ -754,7 +989,7 @@ index acc34c4..98de64a 100644
      private settingsService: SettingsService
    ) {
      this.subscriptions.add(
-@@ -196,6 +201,13 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
+@@ -196,6 +212,14 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
    // item is updated in place) so re-derive item state whenever the input changes
    ngOnChanges(changes: SimpleChanges): void {
      if (changes['item'] && this.item) {
@@ -763,12 +998,13 @@ index acc34c4..98de64a 100644
 +      if (this.item.hasActionCounts) {
 +        this.actionCountsSubscription = this.mediaService.getActionCounts(this.item).subscribe(counts => {
 +          this.actionCounts = counts;
++          this.intensityColor = counts && counts.activeMs >= 30000 ? this.intensityShade(counts.perMinute) : '#414755';
 +        });
 +      }
        this.altScripts = [];
        this.filterAltScripts(this.item);
        this.tags = this.item.metaData?.tags ? [...this.item.metaData.tags] : [];
-@@ -301,6 +313,7 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
+@@ -301,6 +325,7 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
  
  
    ngOnDestroy(): void {
@@ -776,7 +1012,7 @@ index acc34c4..98de64a 100644
      if (this.longPressTimer !== null) {
        clearTimeout(this.longPressTimer);
        this.longPressTimer = null;
-@@ -525,4 +538,4 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
+@@ -525,4 +550,4 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
          this.altScripts.push(x);
      });
    }
@@ -865,21 +1101,17 @@ index 8ab9f2c..6335bbf 100644
 \ No newline at end of file
 +}
 diff --git a/src/wwwsrc/src/app/components/media-list/media-list.component.html b/src/wwwsrc/src/app/components/media-list/media-list.component.html
-index db48c26..d1372a5 100644
+index db48c26..7a34350 100644
 --- a/src/wwwsrc/src/app/components/media-list/media-list.component.html
 +++ b/src/wwwsrc/src/app/components/media-list/media-list.component.html
-@@ -8,7 +8,48 @@
+@@ -8,7 +8,44 @@
         item, so it pushes the list down by its own height). Empty (zero height)
         when the suggestions are in their normal grid position. -->
    <div #suggestionsHost class="suggestions-host"></div>
 -  @if (noMedia()) {
-+  @if (mediaListService.foldersAvailable) {
++  @if (mediaListService.folderPath) {
 +    <nav class="library-navigation" [class.folders-only]="noMedia()" aria-label="Media library">
 +      <div class="library-breadcrumbs">
-+        <button type="button" [attr.aria-pressed]="!mediaListService.folderPath" (click)="selectFolder()">All media</button>
-+        <button type="button" [attr.aria-pressed]="!!mediaListService.folderPath" (click)="selectFolder([])">Folders</button>
-+        <button type="button" aria-label="Smaller thumbnails" (click)="resizeTiles(-50)">−</button>
-+        <button type="button" aria-label="Larger thumbnails" (click)="resizeTiles(50)">+</button>
 +        @if (mediaListService.folderPath; as path) {
 +          @if (path.length && mediaListService.childFolders.length) {
 +            <button type="button" [attr.aria-pressed]="mediaListService.includeSubfolders"
@@ -918,7 +1150,7 @@ index db48c26..d1372a5 100644
      <div id="noMedia" class="media-list-status"><span class="media-list-status-text">No media found</span></div>
    }
    @if (mediaLoading) {
-@@ -17,7 +58,6 @@
+@@ -17,7 +54,6 @@
        <div style="padding-top: 10px;">{{mediaLoadingStatus}}</div>
      </div>
    }
@@ -926,7 +1158,7 @@ index db48c26..d1372a5 100644
      <cdk-virtual-scroll-viewport #mediaListContainer class="media-list" [itemSize]="rowHeight" [minBufferPx]="rowHeight * 4" [maxBufferPx]="rowHeight * 8">
        <div *cdkVirtualFor="let row of rows; trackBy: trackRow" class="media-row">
            @for (item of row; track item.id) {
-@@ -38,5 +78,4 @@
+@@ -38,5 +74,4 @@
            }
          </div>
      </cdk-virtual-scroll-viewport>
@@ -935,7 +1167,7 @@ index db48c26..d1372a5 100644
 \ No newline at end of file
 +</div>
 diff --git a/src/wwwsrc/src/app/components/media-list/media-list.component.ts b/src/wwwsrc/src/app/components/media-list/media-list.component.ts
-index af5f84a..1d7dce2 100644
+index af5f84a..191ee30 100644
 --- a/src/wwwsrc/src/app/components/media-list/media-list.component.ts
 +++ b/src/wwwsrc/src/app/components/media-list/media-list.component.ts
 @@ -12,6 +12,8 @@ import { MediaService } from '../../services/media.service';
@@ -956,7 +1188,15 @@ index af5f84a..1d7dce2 100644
      private mediaListOverlayService: MediaListOverlayService,
      private suggestionsOverlayService: SuggestionsOverlayService,
      private elementRef: ElementRef<HTMLElement>
-@@ -248,15 +250,9 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+@@ -166,6 +168,7 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+         this.pendingRender = true;
+       }
+     });
++    this.mediaListService.folderChanged$.subscribe(() => this.mediaListContainer?.scrollToIndex(0));
+     this.mediaListService.scrollToItem$.subscribe(item => {
+       this.scrollToItem(item);
+     });
+@@ -248,15 +251,9 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
      return row && row.length ? `${row[0].id}:${this.columns}` : index;
    };
  
@@ -973,7 +1213,7 @@ index af5f84a..1d7dce2 100644
      const itemWidth = this.widthInt + 10; // .media-item margin 5px each side
      const columns = Math.max(1, Math.floor(containerWidth / itemWidth));
      // The rows depend only on the column count and the list order, so if
-@@ -273,18 +269,17 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+@@ -273,18 +270,17 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
        rows.push(this.mediaList.slice(i, i + columns));
      }
      this.rows = rows;
@@ -994,25 +1234,20 @@ index af5f84a..1d7dce2 100644
          return false;
        }
      }
-@@ -341,6 +336,17 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+@@ -341,6 +337,12 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
      return this.mediaList?.length == 0;
    }
  
 +  readonly folderThumb = getMediaThumbPath;
 +
-+  resizeTiles(delta: number) {
-+    this.localSettingsService.setThumbSize(Math.min(525, Math.max(100, this.mediaListService.thumbSize + delta)));
-+  }
-+
 +  selectFolder(path?: MediaFolderCrumb[]): void {
 +    this.mediaListService.selectFolder(path);
-+    this.mediaListContainer?.scrollToIndex(0);
 +  }
 +
    onItemClick(item: MediaItem) {
      this.videoService.playVideo(item);
      // Selecting a video closes the full screen media sheet so the new video is
-@@ -356,7 +362,8 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+@@ -356,7 +358,8 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
    }
  
    getThumbSize(): number {
@@ -1022,7 +1257,7 @@ index af5f84a..1d7dce2 100644
    }
  
    updateMetadata(item: MediaItem) {
-@@ -379,12 +386,13 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+@@ -379,12 +382,13 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
  
    private updateItem(item: MediaItem)
    {
@@ -1040,6 +1275,154 @@ index af5f84a..1d7dce2 100644
        // Swap the item in place in its row. Rebuilding all rows here would
        // re-chunk the entire list and force the virtual scroller to re-diff
        // every row on each update message - the inner @for (track item.id)
+diff --git a/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.css b/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.css
+index 9588e90..fe96503 100644
+--- a/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.css
++++ b/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.css
+@@ -192,45 +192,34 @@
+     white-space: nowrap;
+ }
+ 
+-/* Compact the toolbar on small / mobile screens. The right group unwraps:
+-   its icon buttons join the logo row (pushed to the right edge) and the
+-   search box drops to its own full-width row. */
+-@media (max-width: 640px) {
+-    .media-toolbar {
+-        padding: 6px 8px;
+-        gap: 4px;
+-        flex-wrap: wrap;
+-    }
+-
+-    .toolbar-left {
+-        gap: 4px;
+-    }
+-
+-    .toolbar-brand {
+-        height: 22px;
+-    }
+-
+-    /* Dissolve the wrapper so its children become direct flex items of the
+-       toolbar row - this is what lets the search box span the full width. */
+-    .toolbar-right {
+-        display: contents;
+-    }
+-
+-    /* .toolbar-right's margin-left: auto disappears with display: contents,
+-       so the first (always-present) button pushes the icon row to the right. */
+-    .toolbar-right > button:first-child {
+-        margin-left: auto;
+-    }
+-
+-    .toolbar-search {
+-        flex: 1 1 100%;
+-        max-width: none;
+-        padding-left: 10px;
+-    }
+-
+-    .toolbar-search-input {
+-        font-size: var(--font-size-small);
+-    }
++.media-toolbar { padding: 4px 8px; gap: 6px; }
++.toolbar-left, .toolbar-center, .toolbar-right { flex: 0 0 auto; gap: 5px; }
++.toolbar-right { flex: 1 1 auto; }
++.toolbar-search { max-width: 360px; }
++.nav-tool {
++    background: #283140;
++    color: white;
++    font: 600 16px Arial;
++    border: 1px solid #495669;
++    border-radius: 10px;
++    min-width: 44px;
++    min-height: 44px;
++    padding: 0 12px;
++    cursor: pointer;
++}
++.nav-tool[aria-pressed="true"], .nav-tool[aria-expanded="true"] { background: #224d73; border-color: #77c8ff; }
++.nav-tool:is(:hover, :focus-visible) { background: #386288; outline: 1px solid white; }
++.more-tools { display: none; }
++@media (max-width: 1060px) {
++    .media-toolbar { flex-wrap: wrap; }
++    .more-tools { display: block; margin-left: auto; }
++    .media-toolbar:not(.tools-open) :is(.toolbar-center,.toolbar-right) { display: none; }
++    .toolbar-center { flex: 1 1 100%; flex-wrap: wrap; }
++    .toolbar-right { justify-content: center; }
++}
++@media (max-width: 420px) {
++    .media-toolbar { gap: 3px; padding: 4px; }
++    .nav-tool { padding: 0 8px; font-size: 15px; }
+ }
+ 
+ /* Close button for the full screen media sheet (the toolbar's header). */
+diff --git a/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.html b/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.html
+index ce9d6fc..482e018 100644
+--- a/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.html
++++ b/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.html
+@@ -1,4 +1,4 @@
+-<div class="media-toolbar"
++<div class="media-toolbar" [class.tools-open]="toolsOpen"
+      (mousedown)="onSheetDragStart($event)"
+      (mousemove)="onSheetDragMove($event)"
+      (mouseup)="onSheetDragEnd()"
+@@ -7,9 +7,21 @@
+      (touchend)="onSheetDragEnd()">
+   <div class="toolbar-left">
+     <app-menu (tcodeClick)="toggleTcodeDrawer()" (profilesClick)="toggleProfilesDrawer()"></app-menu>
+-    <img class="toolbar-brand" src="://images/icons/XTP-icon.png" alt="XTP" />
++    @if (mediaListService.foldersAvailable) {
++      <button class="nav-tool" [attr.aria-pressed]="!mediaListService.folderPath" (click)="mediaListService.selectFolder()">All media</button>
++      <button class="nav-tool" [attr.aria-pressed]="!!mediaListService.folderPath" (click)="mediaListService.selectFolder([])">Folders</button>
++    }
+   </div>
++  <button class="nav-tool more-tools" aria-label="More tools" [attr.aria-expanded]="toolsOpen" (click)="toolsOpen = !toolsOpen">•••</button>
++    @if (isFullScreen) {
++      <button class="close-sheet-button icon-button icon-button--dark" title="Close media list" (click)="closeSheet()">
++        <svg class="buttonImage"><use href="#x"></use></svg>
++      </button>
++    }
+   <div class="toolbar-center">
++    <ng-content></ng-content>
++    <button class="nav-tool" aria-label="Smaller thumbnails" (click)="resizeTiles(-50)">−</button>
++    <button class="nav-tool" aria-label="Larger thumbnails" (click)="resizeTiles(50)">+</button>
+     <button title="Thumbnail size" class="thumb-size-button icon-button icon-button--dark" [class.button-down]="!thumbSizeInputHidden" (click)="toggleThumbSizeDrawer()">
+       <svg class="buttonImage"><use href="#grid"></use></svg>
+     </button>
+@@ -27,11 +39,6 @@
+         <svg class="buttonImage"><use href="#reload"></use></svg>
+       </button>
+     }
+-    @if (isFullScreen) {
+-      <button class="close-sheet-button icon-button icon-button--dark" title="Close media list" (click)="closeSheet()">
+-        <svg class="buttonImage"><use href="#x"></use></svg>
+-      </button>
+-    }
+   </div>
+   <div class="toolbar-right">
+     <button class="clear-filters-button icon-button icon-button--dark" title="Clear all filters" [class.disabled]="activeFilterCount == 0" (click)="clearAllFilters()">
+diff --git a/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.ts b/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.ts
+index 7ef3853..7435a5e 100644
+--- a/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.ts
++++ b/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.ts
+@@ -45,6 +45,11 @@ export class MediaToolbarComponent implements OnInit, OnDestroy {
+     { value: ShowMode.ThreeD, label: '3D only' },
+     { value: ShowMode.TwoD, label: '2D and audio only' }
+   ];
++  toolsOpen = false;
++  resizeTiles(delta: number) {
++    this.onThumbSizeChange(Math.min(525, Math.max(50, this.currentThumbSize + delta)));
++  }
++
+   currentThumbSize: number = this.localSettingsService.thumbSizeDefault;
+   // 50-500px in 25px steps, same range as the old settings tab select.
+   thumbSizeOptions: number[] = Array.from({ length: 20 }, (_, i) => 50 + i * 25);
+@@ -57,7 +62,7 @@ export class MediaToolbarComponent implements OnInit, OnDestroy {
+     private serverService: ServerService,
+     private messageHandlerService: MessageHandlerService,
+     private appState: AppStateService,
+-    private mediaListService: MediaListService,
++    public mediaListService: MediaListService,
+     private videoService: VideoService,
+     private toolbarStateService: MediaToolbarStateService
+   ) {
 diff --git a/src/wwwsrc/src/app/middleware/api-injector.ts b/src/wwwsrc/src/app/middleware/api-injector.ts
 index 133b7e4..5751066 100644
 --- a/src/wwwsrc/src/app/middleware/api-injector.ts
@@ -1099,7 +1482,7 @@ index 0831084..9fed24b 100644
      private thumbSizeSubject = new BehaviorSubject<number>(this.thumbSizeDefault);
      thumbSize$: Observable<number> = this.thumbSizeSubject.asObservable();
 diff --git a/src/wwwsrc/src/app/services/media-list-service.ts b/src/wwwsrc/src/app/services/media-list-service.ts
-index 82342cf..0823646 100644
+index 82342cf..275df46 100644
 --- a/src/wwwsrc/src/app/services/media-list-service.ts
 +++ b/src/wwwsrc/src/app/services/media-list-service.ts
 @@ -8,6 +8,7 @@ import { LocalSettingsService } from "./local-settings.service";
@@ -1120,7 +1503,7 @@ index 82342cf..0823646 100644
          this.mediaListSubject.next(list);
          this.applyFilterAndSort();
      }
-@@ -95,6 +99,27 @@ export class MediaListService {
+@@ -95,6 +99,30 @@ export class MediaListService {
      sortBy: SortMode = this.localSettingsService.sortDefault;
      show: ShowMode = this.localSettingsService.showDefault;
      thumbSize: number = this.localSettingsService.thumbSizeDefault;
@@ -1130,7 +1513,10 @@ index 82342cf..0823646 100644
 +    childFolders: MediaFolderCrumb[] = [];
 +    private filteredList: MediaItem[] = [];
 +
++    readonly folderChanged$ = new Subject<void>();
++
 +    selectFolder(path?: MediaFolderCrumb[]): void {
++        this.folderChanged$.next();
 +        this.folderPath = path;
 +        this.displayFilteredList();
 +    }
@@ -1148,7 +1534,7 @@ index 82342cf..0823646 100644
  
      private selectedTags: string[] = [];
      private shufflePlayMode: boolean = false;
-@@ -312,7 +337,8 @@ export class MediaListService {
+@@ -312,7 +340,8 @@ export class MediaListService {
  
          // Cancelable: abort emission if a newer call started
          if (this.filterAndSortGeneration !== gen) return;
