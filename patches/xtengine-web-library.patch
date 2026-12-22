@@ -1,93 +1,55 @@
 diff --git a/src/lib/handler/funscripthandler.cpp b/src/lib/handler/funscripthandler.cpp
-index 213b046..d57deb8 100644
+index 213b046..023037b 100644
 --- a/src/lib/handler/funscripthandler.cpp
 +++ b/src/lib/handler/funscripthandler.cpp
 @@ -1,6 +1,7 @@
  #include "funscripthandler.h"
  
  #include <qmath.h>
-+#include <algorithm>
++#include <QSet>
  #include "xmediastatehandler.h"
  #include "../tool/file-util.h"
  
-@@ -316,6 +317,68 @@ void FunscriptHandler::parseScriptInfo(ScriptInfo& script)
+@@ -316,6 +317,30 @@ void FunscriptHandler::parseScriptInfo(ScriptInfo& script)
      parseScriptInfo(json, script);
  }
  
-+QJsonObject FunscriptHandler::countLibraryActions(const QString &scriptBase, const QStringList &tracks)
++QJsonObject FunscriptHandler::countLibraryActions(const QString &scriptBase)
 +{
-+    const auto readIfPresent = [](const QString &path) {
-+        return QFileInfo::exists(path) ? readScriptJson(path) : QJsonObject{};
-+    };
-+    bool hasActions = false;
-+    QList<QPair<qint64, int>> events;
-+    const auto count = [&](const QJsonObject &script, int weight) {
-+        if (!script["actions"].isArray())
-+            return qsizetype{0};
-+        hasActions = true;
-+        QHash<qint64, int> actions;
-+        jsonToFunscript(script, actions);
-+        for (auto it = actions.cbegin(); it != actions.cend(); ++it)
-+            events.append({it.key(), weight});
-+        return actions.size();
-+    };
-+
-+    const auto main = readIfPresent(scriptBase + ".funscript");
-+    const auto channels = main[m_sfmaJSONObjectName].toObject();
-+    const auto linear = count(channels.contains("stroke") ? channels["stroke"].toObject() : main, 2);
-+    qsizetype other = 0;
-+    for (const auto &track : tracks) {
-+        const auto separate = readIfPresent(scriptBase + "." + track + ".funscript");
-+        // A standalone axis file takes precedence over that axis inside the main file.
-+        other += count(separate.isEmpty() ? channels[track].toObject() : separate, 1);
-+    }
-+    if (!hasActions)
++    const QString path = scriptBase + ".funscript";
++    if (!QFileInfo::exists(path))
 +        return {};
-+    // Use a sliding window so a burst across a clock boundary stays together.
-+    std::sort(events.begin(), events.end());
-+    // Bound the influence of a brief spike (including simultaneous axes).
-+    // Ten seconds alone cannot reach even the amber threshold of 90.
-+    constexpr int maxPerSecond = 8;
-+    qint64 second = -1;
-+    int remaining = 0;
-+    for (auto &event : events) {
-+        if (event.first / 1000 != second) {
-+            second = event.first / 1000;
-+            remaining = maxPerSecond;
-+        }
-+        event.second = qMin(remaining, event.second);
-+        remaining -= event.second;
-+    }
-+    constexpr qint64 windowMs = 60000;
-+    qsizetype left = 0;
-+    qint64 running = 0, peak = 0, start = 0;
-+    for (const auto &event : std::as_const(events)) {
-+        running += event.second;
-+        while (event.first - events.at(left).first >= windowMs)
-+            running -= events.at(left++).second;
-+        if (running > peak) {
-+            peak = running;
-+            start = events.at(left).first;
-+        }
-+    }
-+    return {{"linear", qint64(linear)}, {"other", qint64(other)},
-+            {"weighted", qint64(linear * 2 + other)}, {"peak", peak},
-+            {"peakStartMs", start}, {"windowMs", windowMs},
-+            {"lastMs", events.isEmpty() ? 0 : events.constLast().first}};
++    const auto main = readScriptJson(path);
++    const auto channels = main[m_sfmaJSONObjectName].toObject();
++    const auto stroke = channels.contains("stroke") ? channels["stroke"].toObject() : main;
++    if (!stroke["actions"].isArray())
++        return {};
++
++    QHash<qint64, int> actions;
++    jsonToFunscript(stroke, actions);
++    // Average over the full script, omitting only empty five-second sections.
++    // Count each timestamp once, just as the playback parser does.
++    constexpr qint64 sectionMs = 5000;
++    QSet<qint64> active;
++    for (auto it = actions.cbegin(); it != actions.cend(); ++it)
++        active.insert(it.key() / sectionMs);
++    const qint64 activeMs = active.size() * sectionMs;
++    const auto rate = activeMs ? qRound64(actions.size() * 60000.0 / activeMs) : 0;
++    return {{"linear", qint64(actions.size())}, {"activeMs", activeMs}, {"perMinute", rate}};
 +}
 +
  void FunscriptHandler::setFunscriptSettings(const Track& channelName, Funscript &funscript)
  {
      funscript.settings.channel = channelName;
 diff --git a/src/lib/handler/funscripthandler.h b/src/lib/handler/funscripthandler.h
-index 75565c2..812c773 100644
+index 75565c2..4eba1be 100644
 --- a/src/lib/handler/funscripthandler.h
 +++ b/src/lib/handler/funscripthandler.h
 @@ -67,6 +67,7 @@ public:
      static QJsonObject readScriptJson(QString scriptPath);
      static void parseScriptInfo(const QJsonObject& json, ScriptInfo& script);
      static void parseScriptInfo(ScriptInfo& script);
-+    static QJsonObject countLibraryActions(const QString &scriptBase, const QStringList &tracks);
++    static QJsonObject countLibraryActions(const QString &scriptBase);
      static void jsonToFunscript(const QJsonObject& json, FunscriptMetadata& metadata);
  
  private:
@@ -101,7 +63,7 @@ index 75565c2..812c773 100644
      qint64 findClosest(const qint64& value, const QList<qint64>& a);
      void calculateSpeedModifier(int& interval);
 diff --git a/src/lib/handler/httphandler.cpp b/src/lib/handler/httphandler.cpp
-index 666ae0b..c590e82 100644
+index 666ae0b..5aa9335 100644
 --- a/src/lib/handler/httphandler.cpp
 +++ b/src/lib/handler/httphandler.cpp
 @@ -1,9 +1,11 @@
@@ -152,7 +114,7 @@ index 666ae0b..c590e82 100644
      object["thumbState"] = (int)item.thumbState;
      object["thumbFileLoading"] = LOADING_IMAGE;
      object["thumbFileLoadingCurrent"] = LOADING_CURRENT_IMAGE;
-@@ -1294,6 +1311,29 @@ QJsonObject HttpHandler::createMediaObject(const LibraryListItem27& item, QStrin
+@@ -1294,6 +1311,22 @@ QJsonObject HttpHandler::createMediaObject(const LibraryListItem27& item, QStrin
      return object;
  }
  
@@ -168,15 +130,8 @@ index 666ae0b..c590e82 100644
 +        return QtFuture::makeReadyValueFuture(QHttpServerResponse(Status::NotFound));
 +
 +    const QString scriptBase = item->script.isEmpty() ? item->pathNoExtension : XFileUtil::getPathNoExtension(item->script);
-+    QStringList tracks;
-+    for (const auto &channelName : TCodeChannelLookup::getChannels()) {
-+        const auto channel = TCodeChannelLookup::getChannel(channelName);
-+        if (channel->track != Track::Stroke && channel->Type != ChannelType::HalfOscillate && !channel->trackName.isEmpty())
-+            tracks.append(channel->trackName);
-+    }
-+    tracks.removeDuplicates();
-+    return QtConcurrent::run([scriptBase, tracks]() {
-+        return QHttpServerResponse(FunscriptHandler::countLibraryActions(scriptBase, tracks));
++    return QtConcurrent::run([scriptBase]() {
++        return QHttpServerResponse(FunscriptHandler::countLibraryActions(scriptBase));
 +    });
 +}
  
@@ -357,10 +312,10 @@ index 813425d..290ceb1 100644
      LibraryListItem27* findItemByName(const QString &value);
      LibraryListItem27* findItemByMediaPath(const QString &value);
 diff --git a/src/tests/t_funscripthandler.cpp b/src/tests/t_funscripthandler.cpp
-index 1fcc1e6..5dc5be5 100644
+index 1fcc1e6..495c036 100644
 --- a/src/tests/t_funscripthandler.cpp
 +++ b/src/tests/t_funscripthandler.cpp
-@@ -11,6 +11,57 @@
+@@ -11,6 +11,55 @@
  
  #include "lib/handler/funscripthandler.h"
  #include "lib/lookup/tcodechannellookup.h"
@@ -381,44 +336,42 @@ index 1fcc1e6..5dc5be5 100644
 +    QVERIFY(QFile::rename(writeScript({{0, 0}, {0, 1}}), base + ".twist.funscript"));
 +    QVERIFY(QFile::rename(writeScript({{0, 0}}), base + " alternate.funscript"));
 +
-+    const auto counts = FunscriptHandler::countLibraryActions(base, {"twist", "roll"});
++    const auto counts = FunscriptHandler::countLibraryActions(base);
 +    QCOMPARE(counts["linear"].toInt(-1), 2);
-+    QCOMPARE(counts["other"].toInt(-1), 3);
-+    QCOMPARE(counts["weighted"].toInt(), 7);
-+    QCOMPARE(counts["peak"].toInt(), 7);
++    QCOMPARE(counts["perMinute"].toInt(), 24);
++
++    const auto twistOnly = writeScriptFile({{"channels", QJsonObject{{"twist", embedded}}}});
++    QVERIFY(FunscriptHandler::countLibraryActions(XFileUtil::getPathNoExtension(twistOnly)).isEmpty());
 +}
 +
 +void T_FunscriptHandler::countsLegacyAndEmptyScripts()
 +{
-+    const QString legacy = writeScript({{0, 0}, {10, 100}});
-+    const auto legacyCounts = FunscriptHandler::countLibraryActions(XFileUtil::getPathNoExtension(legacy), {});
-+    QCOMPARE(legacyCounts["linear"].toInt(-1), 2);
-+    QCOMPARE(legacyCounts["other"].toInt(-1), 0);
++    const auto measure = [this](const QList<QPair<qint64, int>> &actions) {
++        return FunscriptHandler::countLibraryActions(XFileUtil::getPathNoExtension(writeScript(actions)));
++    };
++    // Two slow sections and a faster one, separated by a long empty interval.
++    const auto mixed = measure({{0, 0}, {5000, 100}, {120000, 0}, {121000, 100}, {122000, 0}, {123000, 100}});
++    QCOMPARE(mixed["linear"].toInt(), 6);
++    QCOMPARE(mixed["activeMs"].toInt(), 15000);
++    QCOMPARE(mixed["perMinute"].toInt(), 24);
++    QCOMPARE(measure({{0, 10}, {0, 20}})["perMinute"].toInt(), 12);
++    QCOMPARE(measure({})["perMinute"].toInt(-1), 0);
 +
-+    // A short burst after a long pause straddles the 120-second boundary.
-+    const QString burst = writeScript({{0, 0}, {119000, 50}, {121000, 0}, {123000, 50}, {179000, 0}});
-+    const auto rates = FunscriptHandler::countLibraryActions(XFileUtil::getPathNoExtension(burst), {});
-+    QCOMPARE(rates["weighted"].toInt(), 10);
-+    QCOMPARE(rates["peak"].toInt(), 6);
-+    QCOMPARE(rates["peakStartMs"].toInt(), 119000);
-+    QCOMPARE(rates["lastMs"].toInt(), 179000);
-+
-+    QList<QPair<qint64, int>> spike;
-+    for (int i = 0; i < 200; ++i)
-+        spike.append({i * 50, i % 2 * 100});
-+    const auto limited = FunscriptHandler::countLibraryActions(XFileUtil::getPathNoExtension(writeScript(spike)), {});
-+    QCOMPARE(limited["weighted"].toInt(), 400);
-+    QCOMPARE(limited["peak"].toInt(), 80);
-+
-+    const auto empty = writeScript({});
-+    const auto emptyCounts = FunscriptHandler::countLibraryActions(XFileUtil::getPathNoExtension(empty), {});
-+    QCOMPARE(emptyCounts["linear"].toInt(-1), 0);
-+    QVERIFY(FunscriptHandler::countLibraryActions(m_tempDir.filePath("missing"), {}).isEmpty());
++    // One slow minute, a two-minute pause and one fast minute.
++    QList<QPair<qint64, int>> script;
++    for (int i = 0; i < 60; ++i)
++        script.append({i * 1000, i % 2 * 100});
++    for (int i = 0; i < 240; ++i)
++        script.append({180000 + i * 250, i % 2 * 100});
++    const auto full = measure(script);
++    QCOMPARE(full["activeMs"].toInt(), 120000);
++    QCOMPARE(full["perMinute"].toInt(), 150);
++    QVERIFY(FunscriptHandler::countLibraryActions(m_tempDir.filePath("missing")).isEmpty());
 +}
  
  void T_FunscriptHandler::initTestCase()
  {
-@@ -475,4 +526,4 @@ void T_FunscriptHandler::readScriptJsonInvalidFile()
+@@ -475,4 +524,4 @@ void T_FunscriptHandler::readScriptJsonInvalidFile()
  
      QJsonObject json = FunscriptHandler::readScriptJson(path);
      QVERIFY(json.isEmpty());
@@ -445,11 +398,259 @@ index dc65ca7..e1bde70 100644
 -#endif // T_FUNSCRIPTHANDLER_H
 \ No newline at end of file
 +#endif // T_FUNSCRIPTHANDLER_H
+diff --git a/src/wwwsrc/src/app/components/external-player/external-player.component.css b/src/wwwsrc/src/app/components/external-player/external-player.component.css
+index 0ae198c..9a90bd2 100644
+--- a/src/wwwsrc/src/app/components/external-player/external-player.component.css
++++ b/src/wwwsrc/src/app/components/external-player/external-player.component.css
+@@ -3,7 +3,7 @@
+     opacity: 0 !important;
+ }
+ 
+-/* Compact player container: header + name/button row + heat map + script
++/* Compact player container: header + name/button row + script
+    status. Collapses to zero height (with the same fade as the video player)
+    when nothing is playing. */
+ .external-player-container {
+@@ -39,42 +39,6 @@
+     box-sizing: border-box;
+ }
+ 
+-/* Funscript heat map: spans the full view width. It is display only here
+-   (no seek on click - seeking drives the media player directly). */
+-.external-player-heatmap {
+-    position: relative;
+-    width: 100%;
+-    height: 20vh;
+-    background: black;
+-    overflow: hidden;
+-}
+-
+-.external-player-heatmap-svg {
+-    width: 100%;
+-    height: 100%;
+-}
+-
+-.external-player-heatmap-svg > svg {
+-    display: block;
+-    width: 100%;
+-    height: 100%;
+-}
+-
+-/* Blue progress line: mirrors the video player's .heatmap-progress-line. Its
+-   left offset is driven by the external player's reported time (see
+-   startPositionLineUpdates). */
+-.external-player-heatmap-line {
+-    position: absolute;
+-    top: 0;
+-    left: 0;
+-    height: 100%;
+-    width: 2px;
+-    margin-left: -1px;
+-    background: #00bfff;
+-    box-shadow: 0 0 4px #00bfff;
+-    pointer-events: none;
+-}
+-
+ /* Second line: the playing item's name (ellipsized). */
+ .external-player-info {
+     padding: 0px 15px;
+diff --git a/src/wwwsrc/src/app/components/external-player/external-player.component.html b/src/wwwsrc/src/app/components/external-player/external-player.component.html
+index 5d74159..8c91837 100644
+--- a/src/wwwsrc/src/app/components/external-player/external-player.component.html
++++ b/src/wwwsrc/src/app/components/external-player/external-player.component.html
+@@ -51,14 +51,7 @@
+     </button>
+   </div>
+ 
+-  @if (showHeatmap) {
+-    <div class="external-player-heatmap">
+-      <div class="external-player-heatmap-svg" [innerHTML]="heatmapSvgSafe"></div>
+-      <div #heatmapLine class="external-player-heatmap-line"></div>
+-    </div>
+-  }
+-
+-  <!-- Script status: under the heat map, full view width with a static
++  <!-- Script status: under the controls, full view width with a static
+        10vh height that scrolls on y. Opening it pushes the media list down
+        by exactly 10vh; the fixed height keeps it from resizing as channel
+        bars are added/removed internally. -->
+diff --git a/src/wwwsrc/src/app/components/external-player/external-player.component.ts b/src/wwwsrc/src/app/components/external-player/external-player.component.ts
+index 6552ce5..b3e0456 100644
+--- a/src/wwwsrc/src/app/components/external-player/external-player.component.ts
++++ b/src/wwwsrc/src/app/components/external-player/external-player.component.ts
+@@ -1,12 +1,10 @@
+-import { Component, OnInit, OnDestroy, ChangeDetectionStrategy, ElementRef, NgZone, ViewChild } from '@angular/core';
+-import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
++import { Component, OnInit, OnDestroy, ChangeDetectionStrategy } from '@angular/core';
+ 
+ import { Subscription } from 'rxjs';
+ import { VideoService } from '../../services/video.service';
+ import { MediaItem } from '../../models/interfaces';
+ import { WebsocketService } from '../../services/websocket.service';
+ import { MessageHandlerService } from '../../services/message-handler.service';
+-import { LocalSettingsService } from '../../services/local-settings.service';
+ import { MediaListService } from '../../services/media-list-service';
+ import { MediaItemPropertiesComponent } from '../media-item-properties/media-item-properties.component';
+ import { MediaItemAltScriptsComponent } from '../media-item-alt-scripts/media-item-alt-scripts.component';
+@@ -17,7 +15,7 @@ import { ServerService } from '../../services/server.service';
+ 
+ // Compact stand-in for the video player while media plays on the external
+ // player (see the "External player" local setting). It shows the playing
+-// item's name and heat map plus the player controls that do not drive the
++// item's name plus the player controls that do not drive the
+ // media player directly (play/pause, seek, volume, rate, prev/next and
+ // full screen are all absent).
+ @Component({
+@@ -42,22 +40,6 @@ export class ExternalPlayerComponent implements OnInit, OnDestroy {
+     hasTCodeCommands = false;
+     mediaSettingsOpen = false;
+     altScriptsOpen = false;
+-    heatmapSvg: string | null = null;
+-    // The heat map SVG is generated by the XTEngine server (trusted). It must
+-    // be marked safe because the HTML sanitizer only whitelists HTML elements
+-    // and would strip the svg/rect/path tags.
+-    heatmapSvgSafe: SafeHtml | null = null;
+-    disableHeatmap = false;
+-    get showHeatmap(): boolean {
+-        return !this.disableHeatmap && this.heatmapSvg !== null;
+-    }
+-    // Blue progress line over the heat map (see .external-player-heatmap-line).
+-    @ViewChild('heatmapLine') heatmapLineRef: ElementRef | null = null;
+-    private positionLineRafId: number | null = null;
+-    // Latest position reported by the external player (see
+-    // externalMediaPosition$) plus the local arrival time, so the rAF loop can
+-    // extrapolate smoothly between the ~10 Hz updates.
+-    private m_position = {time: 0, duration: 0, playing: false, playbackSpeed: 1, updatedAt: 0};
+     // Auto-advance: when the external player reaches the last few seconds of
+     // the video, start the next item in the displayed media list. The
+     // threshold pre-loads the next video so there is no gap at the end.
+@@ -69,14 +51,11 @@ export class ExternalPlayerComponent implements OnInit, OnDestroy {
+     private subscriptions: Subscription[] = [];
+ 
+     constructor(
+-        private localSettingsService: LocalSettingsService,
+         private webSocketService: WebsocketService,
+         private messageHandlerService: MessageHandlerService,
+         private videoService: VideoService,
+         private mediaListService: MediaListService,
+         private serverService: ServerService,
+-        private sanitizer: DomSanitizer,
+-        private ngZone: NgZone
+     ) {
+         this.subscriptions.push(
+             this.messageHandlerService.stopAllMedia$.subscribe(() => {
+@@ -99,31 +78,16 @@ export class ExternalPlayerComponent implements OnInit, OnDestroy {
+             this.videoService.playingMediaItem$.subscribe(v => {
+                 const previous = this.mediaItem;
+                 this.mediaItem = v;
+-                // Only drop the heat map when a *different* video starts (or
+-                // none). The playing item is re-emitted on metadata updates
+-                // for the same item, and those must not wipe a heat map that
+-                // just arrived.
+                 if (!v || !previous || v.id !== previous.id) {
+-                    this.setHeatmapSvg(null);
+-                    this.resetPosition();
+                     // A new video starts playing (or playback stops): (re)arm
+                     // the auto-advance for it.
+                     this.autoAdvanceArmed = v != null;
+                 }
+             }),
+-            this.localSettingsService.disableHeatmap$.subscribe(v => this.disableHeatmap = v),
+-            this.messageHandlerService.heatmap$.subscribe(v => this.setHeatmapSvg(v)),
+             this.messageHandlerService.externalMediaPosition$.subscribe(v => {
+                 if (!v) {
+                     return;
+                 }
+-                this.m_position = {
+-                    time: v.time,
+-                    duration: v.duration,
+-                    playing: v.playing,
+-                    playbackSpeed: v.playbackSpeed,
+-                    updatedAt: performance.now()
+-                };
+                 // Auto-advance: near the end of the video, start the next
+                 // displayed media list item. Requires playing (a pause near
+                 // the end must not advance) and is one-shot per video.
+@@ -134,64 +98,10 @@ export class ExternalPlayerComponent implements OnInit, OnDestroy {
+                 }
+             })
+         );
+-        this.startPositionLineUpdates();
+     }
+ 
+     ngOnDestroy(): void {
+         this.subscriptions.forEach(s => s.unsubscribe());
+-        this.stopPositionLineUpdates();
+-    }
+-
+-    setHeatmapSvg(svg: string | null): void {
+-        this.heatmapSvg = svg;
+-        this.heatmapSvgSafe = svg ? this.sanitizer.bypassSecurityTrustHtml(svg) : null;
+-    }
+-
+-    // The external player's position arrives in ~10 Hz websocket updates. Move
+-    // the heat map's blue progress line with requestAnimationFrame,
+-    // extrapolating between updates while playing (mirrors the video player's
+-    // startHeatmapLineUpdates). The style is written directly to the DOM
+-    // outside the Angular zone so it costs nothing per frame.
+-    private startPositionLineUpdates(): void {
+-        if (this.positionLineRafId !== null) {
+-            return;
+-        }
+-        this.ngZone.runOutsideAngular(() => {
+-            const tick = (): void => {
+-                this.positionLineRafId = requestAnimationFrame(tick);
+-                const line = this.heatmapLineRef?.nativeElement;
+-                const p = this.m_position;
+-                if (line && p.duration > 0) {
+-                    let current = p.time;
+-                    if (p.playing) {
+-                        current += (performance.now() - p.updatedAt) * p.playbackSpeed;
+-                    }
+-                    if (current < 0)
+-                        current = 0;
+-                    if (current > p.duration)
+-                        current = p.duration;
+-                    line.style.left = (current / p.duration) * 100 + '%';
+-                }
+-            };
+-            this.positionLineRafId = requestAnimationFrame(tick);
+-        });
+-    }
+-
+-    private stopPositionLineUpdates(): void {
+-        if (this.positionLineRafId !== null) {
+-            cancelAnimationFrame(this.positionLineRafId);
+-            this.positionLineRafId = null;
+-        }
+-    }
+-
+-    // Drop the reported position (a new video started or playback stopped) so
+-    // the line parks at 0 until the external player reports again.
+-    private resetPosition(): void {
+-        this.m_position = {time: 0, duration: 0, playing: false, playbackSpeed: 1, updatedAt: 0};
+-        const line = this.heatmapLineRef?.nativeElement;
+-        if (line) {
+-            line.style.left = '0%';
+-        }
+     }
+ 
+     // Hidden in the template for now (they need seeking in the external
+@@ -254,8 +164,6 @@ export class ExternalPlayerComponent implements OnInit, OnDestroy {
+             this.toggleMotionProfiles();
+         if (this.tcodeCommandsOpen)
+             this.toggleTCodeCommands();
+-        this.setHeatmapSvg(null);
+-        this.resetPosition();
+         this.videoService.stopVideo();
+     }
+ }
+\ No newline at end of file
 diff --git a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.css b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.css
-index 4b0752c..7c26565 100644
+index 4b0752c..92b83dc 100644
 --- a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.css
 +++ b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.css
-@@ -170,6 +170,20 @@
+@@ -170,6 +170,21 @@
      padding: 0;
      filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.8));
  }
@@ -465,12 +666,13 @@ index 4b0752c..7c26565 100644
 +    border-radius: 0.4em;
 +    pointer-events: auto;
 +}
++.media-thumb-badge--actions.short-sample { background: #414755; }
 +.media-thumb-badge--actions.medium { background: #ffbf47; color: #201603; }
 +.media-thumb-badge--actions.high { background: #b51e38; color: white; }
  .media-thumb-badge--alt {
      bottom: 4px;
      right: 4px;
-@@ -371,4 +385,4 @@
+@@ -371,4 +386,4 @@
  
  .media-item-playing .name {
      color: var(--media-item-playing-color);
@@ -478,25 +680,27 @@ index 4b0752c..7c26565 100644
 \ No newline at end of file
 +}
 diff --git a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.html b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.html
-index fc66ca5..953ff8a 100644
+index fc66ca5..ff0c771 100644
 --- a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.html
 +++ b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.html
-@@ -25,6 +25,14 @@
+@@ -25,6 +25,16 @@
      <div class="media-overlay">
        <span class="play-icon">&#9654;</span>
      </div>
 +    @if (actionCounts; as counts) {
 +      <span class="media-thumb-badge media-thumb-badge--actions" role="img"
-+        [class.medium]="counts.peak >= 90" [class.high]="counts.peak >= 180"
-+        [attr.aria-label]="'Peak ' + counts.peak + ' weighted actions per minute. ' + counts.details"
-+        [title]="counts.details">
-+        Peak {{ counts.peak | number }}/min
++        [class.medium]="counts.activeMs >= 30000 && counts.perMinute >= 90"
++        [class.high]="counts.activeMs >= 30000 && counts.perMinute >= 180"
++        [class.short-sample]="counts.activeMs < 30000"
++        [attr.aria-label]="counts.perMinute + ' linear actions per active minute'"
++        [title]="counts.linear + ' linear actions in ' + counts.activeMs / 1000 + ' active seconds'">
++        {{ counts.perMinute | number }}/min
 +      </span>
 +    }
      @if (hasWatched()) {
        <div class="media-thumb-badge media-thumb-badge--watched" title="Watched">
          <svg [style.width]="headerButtonIconDimension()" [style.height]="headerButtonIconDimension()">
-@@ -81,4 +89,4 @@
+@@ -81,4 +91,4 @@
  
  <ng-template #myLazyLoad let-item="item">
    <img [ngSrc]="getThumbPath(item)" fill [alt]="item.name" class="media-thumb-nail lazy" />
@@ -849,7 +1053,7 @@ index 133b7e4..5751066 100644
                  (object as Record<string, unknown>)[key],
                  object as Record<string, unknown>,
 diff --git a/src/wwwsrc/src/app/models/interfaces.ts b/src/wwwsrc/src/app/models/interfaces.ts
-index b8caa6e..11833c3 100644
+index b8caa6e..d0ec05d 100644
 --- a/src/wwwsrc/src/app/models/interfaces.ts
 +++ b/src/wwwsrc/src/app/models/interfaces.ts
 @@ -21,6 +21,8 @@ export interface MediaItem {
@@ -861,21 +1065,20 @@ index b8caa6e..11833c3 100644
      subtitle: string;
      subtitleRelative: string;
      script: string;
-@@ -48,6 +50,13 @@ export interface MediaItem {
+@@ -48,6 +50,12 @@ export interface MediaItem {
      metaData: MediaItemMetaData;
  }
  
 +export interface MediaActionCounts {
 +    linear: number;
-+    other: number;
-+    peak: number;
-+    details: string;
++    perMinute: number;
++    activeMs: number;
 +}
 +
  // When adding dates, make sure to add it to utils.ts convertMediaItemDates
  // As well for websocket transmition 
  export interface MediaItemMetaData {
-@@ -336,4 +345,4 @@ export interface XTPWebMediaState {
+@@ -336,4 +344,4 @@ export interface XTPWebMediaState {
      currentTime: number;
      duration: number;
      playbackSpeed: number;
@@ -956,7 +1159,7 @@ index 82342cf..0823646 100644
  
      // //https://stackoverflow.com/questions/2450954/how-to-randomize-shuffle-a-javascript-array
 diff --git a/src/wwwsrc/src/app/services/media.service.ts b/src/wwwsrc/src/app/services/media.service.ts
-index aa436c3..4f69b51 100644
+index aa436c3..a18a807 100644
 --- a/src/wwwsrc/src/app/services/media.service.ts
 +++ b/src/wwwsrc/src/app/services/media.service.ts
 @@ -1,7 +1,7 @@
@@ -978,24 +1181,15 @@ index aa436c3..4f69b51 100644
    constructor(
      private http: HttpClient,
      private appState: AppStateService,
-@@ -24,6 +26,28 @@ export class MediaService {
+@@ -24,6 +26,19 @@ export class MediaService {
      return this.http.get<any>('/media');
    }
  
 +  getActionCounts(item: MediaItem): Observable<MediaActionCounts | null> {
 +    let counts = this.actionCounts.get(item);
 +    if (!counts) {
-+      counts = this.http.get<{ linear: number; other: number; peak: number; peakStartMs: number;
-+        windowMs: number; weighted: number; lastMs: number }>('/media-action-counts', { params: { id: item.id } }).pipe(
-+        map(({ linear, other, peak, peakStartMs, windowMs, weighted, lastMs }) => {
-+          if (!Number.isFinite(peak)) return null;
-+          const duration = item.duration && item.duration > 0 ? item.duration : 0;
-+          const start = Math.min(peakStartMs, Math.max(0, (duration || lastMs) - windowMs));
-+          const time = Math.floor(start / 60000) + ':' + String(Math.floor(start / 1000) % 60).padStart(2, '0');
-+          const average = duration ? ' · Average ' + Math.round(weighted * 60000 / duration) + '/min' : '';
-+          const details = 'Busiest minute at ' + time + average + ' · ' + linear + ' stroke actions ×2 + ' + other + ' other actions · Peak capped at 8 weighted actions/sec';
-+          return { linear, other, peak, details };
-+        }),
++      counts = this.http.get<MediaActionCounts>('/media-action-counts', { params: { id: item.id } }).pipe(
++        map(counts => Number.isFinite(counts.perMinute) ? counts : null),
 +        catchError(() => of(null)),
 +        shareReplay({ bufferSize: 1, refCount: true }),
 +      );
@@ -1007,7 +1201,7 @@ index aa436c3..4f69b51 100644
    loadMediaList(): void {
      this.http.get<any>('/media').subscribe({
        next: (response) => {
-@@ -81,4 +105,4 @@ export class MediaService {
+@@ -81,4 +96,4 @@ export class MediaService {
    toggleShufflePlay(): void {
      this.appState.setShufflePlayMode(!this.appState.shufflePlayMode);
    }

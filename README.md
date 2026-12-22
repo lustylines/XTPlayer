@@ -79,7 +79,11 @@ The **Flatpak** is self-contained: it runs on the `org.freedesktop.Platform` bas
 
 Choose **Folders** and open a creator or tier to see every matching video below it. Each folder tile shows a preview and the number of matching videos, including nested folders. Switch off **Include subfolders** to see direct files only. **All media** returns to the full grid. Use **−** and **+** to adjust thumbnail size.
 
-**Peak** shows the busiest rolling minute of the default scripts. Each stroke action counts twice and other actions count once. Each second contributes at most eight points, so a ten-second burst stays below 90 even on a multi-axis script. Short clips use the same full minute without extrapolation. Teal means under 90, amber means 90–179 and red means 180 or more. Hover for the peak time, raw counts and uncapped weighted average when video duration is available.
+The thumbnail badge shows **linear actions per active minute** for the default script. Each stroke-axis action counts once. The average includes every five-second section containing at least one linear action and skips empty sections. For example, a minute at 60 actions/min, two minutes of silence and a minute at 240 actions/min give **150/min**.
+
+Teal means under 90, amber means 90–179 and red means 180 or more. Under 30 active seconds the badge is gray because a short burst can give a misleading rate. Hover for the action count and active time.
+
+The external player leaves the space above the library free of the script heatmap. The equalizer button still opens channel status on demand.
 
 **Similar** uses shared tags (rarer tags count more), shared title words and the creator field. It shuffles groups of ten and fills in with random picks when fewer than ten videos match.
 
