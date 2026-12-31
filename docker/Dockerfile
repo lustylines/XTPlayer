@@ -1,6 +1,7 @@
 FROM ubuntu:24.04 AS extract
 COPY XTPlayer*.AppImage /tmp/
-RUN set -eu; set -- /tmp/XTPlayer*.AppImage; test "$#" -eq 1; chmod +x "$1"; "$1" --appimage-extract >/dev/null
+RUN set -eu; set -- /tmp/XTPlayer*.AppImage; test "$#" -eq 1; chmod +x "$1"; "$1" --appimage-extract >/dev/null; \
+    chmod -R a+rX /squashfs-root; chmod a+x /squashfs-root/apprun-hooks/*.sh
 
 FROM ubuntu:24.04
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
