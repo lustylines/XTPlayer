@@ -6,6 +6,8 @@
 #include <QLibrary>
 #include "lib/tool/qsettings_json.h"
 #include <csignal>
+#include <stdexcept>
+#include <QMessageBox>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -117,8 +119,12 @@ int main(int argc, char *argv[])
 
     parser.process(*a);
 
-    const QString instanceProfile = qEnvironmentVariable("XTPLAYER_PROFILE");
-    if (qEnvironmentVariableIsSet("XTPLAYER_PROFILE") && !SettingsHandler::setInstanceProfile(instanceProfile)) {
+    QString instanceProfile = qEnvironmentVariable("XTPLAYER_PROFILE");
+#ifdef Q_OS_WIN
+    if (instanceProfile.isEmpty())
+        instanceProfile = "web-library";
+#endif
+    if (!instanceProfile.isEmpty() && !SettingsHandler::setInstanceProfile(instanceProfile)) {
         qCritical("XTPLAYER_PROFILE must be 1 to 64 lowercase letters, digits, underscores or hyphens, beginning with a letter or digit.");
         delete a;
         return 1;
@@ -151,7 +157,16 @@ int main(int argc, char *argv[])
     }
 #endif
 
-    XTEngine* xtengine = new XTEngine();//Must be called before SettingsHandler functions are called.
+    XTEngine* xtengine;
+    try {
+        xtengine = new XTEngine();
+    } catch (const std::runtime_error &error) {
+        qCritical() << error.what();
+        if (qobject_cast<QApplication*>(a))
+            QMessageBox::critical(nullptr, "XTPlayer settings", QString::fromUtf8(error.what()));
+        delete a;
+        return 1;
+    }
     if(parser.isSet(resetOption)) {
         LogHandler::Info("Resettings settings to default!");
         SettingsHandler::Default();

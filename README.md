@@ -89,9 +89,19 @@ The bottom **↑90%** button sends a single Home command with linear set to 90% 
 
 **Similar** uses shared tags (rarer tags count more), shared title words and the creator field. It shuffles groups of ten and fills in with random picks when fewer than ten videos match.
 
+### Favorite motion profiles and smart shuffle
+
+Open **Menu → Profiles** and star the profiles you use. Tap the toolbar **★** to cycle in the order you starred them. Favorites are saved in this browser for this server address. The shortcut disappears when none of the starred profiles are available.
+
+Open a folder, leave **Include subfolders** on and tap **Shuffle**. Each round visits the current filtered selection without repeats and avoids recent picks at the start of the next round. The next shuffled video button skips ahead. The history lasts for this browser session.
+
 ### Run alongside another XTPlayer instance
 
-Use a named profile for the new build and pick an unused web port. The profile keeps its settings, library metadata, and generated thumbnails in its own directory. Existing thumbnail images stored alongside videos can still be displayed.
+On Windows, extract to a fresh directory. This build automatically uses **web-library** under `%LOCALAPPDATA%\cUrbSide prOd\XTEngine\profiles`. It keeps its own settings, library metadata, generated thumbnails and backups. On first launch it copies settings from a local settings.json or settings.ini beside the executable, otherwise from the current user's XTEngine registry settings. It never writes the copy back to that source. Restore any missing profiles before the first launch. With existing settings the new web port starts at 8091 (8092 if the source used 8091). For example, open `http://127.0.0.1:8091` after enabling the web server. If both servers require passwords, use different browser profiles or hostnames to keep cookies separate.
+
+The backups folder keeps the original import and the ten most recent startup snapshots. Before loading an existing profile the app checks channel data and verifies a fresh backup. If verification fails it stops. To roll back, close the app, save a copy of settings.ini and copy a known-good backup to settings.ini in that same profile. Check the motion limits before reconnecting hardware. Settings backups can contain private information.
+
+For a separate named profile, set `XTPLAYER_PROFILE` before launch. A new custom profile starts clean. For example, in PowerShell use `$env:XTPLAYER_PROFILE = "web-preview"`. On Linux use:
 
 ```sh
 export XTPLAYER_PROFILE=web-preview
@@ -99,10 +109,6 @@ export XTPLAYER_PROFILE=web-preview
 ./XTPlayer --web-server-port 8091
 ./XTPlayer --server
 ```
-
-Open `http://127.0.0.1:8091`. If both instances use web passwords and you open them in the same browser profile, use different hostnames for them, such as `localhost` and `127.0.0.1`. Browser cookies are shared across ports on the same hostname.
-
-On Windows, set the profile with `$env:XTPLAYER_PROFILE = "web-preview"` in PowerShell before running the same commands with `./XTPlayer.exe`.
 
 ## CI builds (GitHub Actions)
 * **Nightly** — built on check in (and on demand via the Actions "Run workflow" button) from `Development` (XTEngine `Development`). Published to the rolling [`nightly` release](https://github.com/jcfain/XTPlayer/releases/tag/nightly).
