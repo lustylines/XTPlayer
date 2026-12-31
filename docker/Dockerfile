@@ -9,11 +9,11 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     libxkbcommon-x11-0 libxcb-cursor0 libva-drm2 libva-x11-2 libusb-1.0-0 libopengl0 \
     && rm -rf /var/lib/apt/lists/* && mkdir /config /media/xtplayer && chown 1000:1000 /config
 COPY --from=extract /squashfs-root /opt/xtplayer
-ENV HOME=/config XDG_CONFIG_HOME=/config/settings XDG_DATA_HOME=/config/data \
+ENV LANG=C.UTF-8 APPDIR=/opt/xtplayer HOME=/config XDG_CONFIG_HOME=/config/settings XDG_DATA_HOME=/config/data \
     XDG_CACHE_HOME=/config/cache QT_QPA_PLATFORM=offscreen XTP_MEDIA_DIR=/media/xtplayer XTP_HTTP_PORT=8080
 WORKDIR /config
 USER 1000:1000
 EXPOSE 8080
-HEALTHCHECK --interval=15s --timeout=5s --start-period=45s --retries=4 \
-  CMD curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$XTP_HTTP_PORT/" | grep -Eq '^(2..|3..|401|403)$'
-ENTRYPOINT ["/opt/xtplayer/AppRun", "--server"]
+HEALTHCHECK --interval=5s --timeout=5s --start-period=15s --retries=4 \
+  CMD curl -fsS --max-time 4 -o /dev/null "http://127.0.0.1:$XTP_HTTP_PORT/"
+ENTRYPOINT ["/opt/xtplayer/AppRun", "--server", "--debug"]

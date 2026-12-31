@@ -11,7 +11,10 @@ trap 'docker compose down -v; rm -f password.txt; rmdir "$MEDIA_DIR" "$tmp"' EXI
 openssl rand -hex 24 > password.txt
 # Disposable CI password only. The runner and container UIDs may differ.
 chmod 644 password.txt
-docker compose up --build --wait --wait-timeout 150 || { docker compose logs; exit 1; }
+docker compose up --build --wait --wait-timeout 150 || { docker compose logs
+  docker inspect --format '{{json .State.Health}}' "$(docker compose ps -q xtplayer)"
+  docker compose exec -T xtplayer sh -c 'cat /proc/net/tcp*; ls -l /opt/xtplayer/usr/bin/www/index.html; curl -sS -v -o /dev/null http://127.0.0.1:8080/'
+  exit 1; }
 docker compose exec -T xtplayer test -r /run/secrets/web_password
 docker compose exec -T xtplayer test -w /config
 docker compose exec -T xtplayer test ! -w /media/xtplayer
