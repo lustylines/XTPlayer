@@ -1137,8 +1137,9 @@ jobs:
           ref: ${{ inputs.player-sha != '' && inputs.player-sha || inputs.player-branch }}
       - name: Clone XTEngine (sibling of the workspace, as the .pro files expect)
         run: |
-          git clone --depth 1 --branch ${{ inputs.engine-branch }} https://github.com/jcfain/XTEngine.git ../XTEngine
-          git -C ../XTEngine apply "$GITHUB_WORKSPACE/patches/xtengine-web-library.patch"
+          git clone -c core.autocrlf=false --depth 1 --branch ${{ inputs.engine-branch }} https://github.com/jcfain/XTEngine.git ../XTEngine
+          # Use the original LF patch, including no-newline markers, on Windows.
+          git show HEAD:patches/xtengine-web-library.patch | git -C ../XTEngine apply -
           # Provenance: log the EXACT commits this build is made from. The
           # XTEngine clone prints no SHA, so without this the engine commit is
           # invisible in the log (this is what made the #113 miss hard to spot).
