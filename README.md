@@ -75,13 +75,51 @@ The **Flatpak** is self-contained: it runs on the `org.freedesktop.Platform` bas
 
 (Building from source with Qt 6.12 needs only glibc 2.34+ on Linux.)
 
+## Web library
+
+Choose **Folders** and open a creator or tier to see every matching video below it. Each folder tile shows a preview and the number of matching videos, including nested folders. Switch off **Include subfolders** to see direct files only. **All media** returns to the full grid. Use **−** and **+** to adjust thumbnail size.
+
+The thumbnail badge shows **linear actions per active minute** for the default script. Each stroke-axis action counts once. The average includes every five-second section containing at least one linear action and skips empty sections. For example, a minute at 60 actions/min, two minutes of silence and a minute at 240 actions/min give **150/min**.
+
+The badge shifts continuously from blue through teal, green, gold, orange, red and magenta to purple at 280/min. Under 30 active seconds the badge is gray because a short burst can give a misleading rate. Hover for the action count and active time.
+
+The top toolbar keeps the library in view. During external playback, open **Player** for controls or **Similar** for suggestions. On narrower screens, **•••** reveals the extra tools.
+
+The bottom **↑90%** button sends a single Home command with linear set to 90% of its live range. Other axes use their normal Home targets. The original Home button is unchanged. Check your device orientation before use. Pause playback first if you want the position to hold, since subsequent script commands can override it.
+
+**Similar** uses shared tags (rarer tags count more), shared title words and the creator field. It shuffles groups of ten and fills in with random picks when fewer than ten videos match.
+
+### Favorite motion profiles and smart shuffle
+
+Open **Menu → Profiles** and star the profiles you use. Tap the toolbar **★** to cycle in the order you starred them. Favorites are saved in this browser for this server address. The shortcut disappears when none of the starred profiles are available.
+
+Open a folder, leave **Include subfolders** on and tap **Shuffle**. Each round visits the current filtered selection without repeats and avoids recent picks at the start of the next round. The next shuffled video button skips ahead. The history lasts for this browser session.
+
+### Run alongside another XTPlayer instance
+
+On Windows, extract to a fresh directory. This build automatically uses **web-library** under `%LOCALAPPDATA%\cUrbSide prOd\XTEngine\profiles`. It keeps its own settings, library metadata, generated thumbnails and backups. On first launch it copies settings from a local settings.json or settings.ini beside the executable, otherwise from the current user's XTEngine registry settings. It never writes the copy back to that source. Restore any missing profiles before the first launch. With existing settings the new web port starts at 8091 (8092 if the source used 8091). For example, open `http://127.0.0.1:8091` after enabling the web server. If both servers require passwords, use different browser profiles or hostnames to keep cookies separate.
+
+The backups folder keeps the original import and the ten most recent startup snapshots. Before loading an existing profile the app checks channel data and verifies a fresh backup. If verification fails it stops. To roll back, close the app, save a copy of settings.ini and copy a known-good backup to settings.ini in that same profile. Check the motion limits before reconnecting hardware. Settings backups can contain private information.
+
+For a separate named profile, set `XTPLAYER_PROFILE` before launch. A new custom profile starts clean. For example, in PowerShell use `$env:XTPLAYER_PROFILE = "web-preview"`. On Linux use:
+
+```sh
+export XTPLAYER_PROFILE=web-preview
+./XTPlayer --add-media-folder "/path/to/videos"
+./XTPlayer --web-server-port 8091
+./XTPlayer --server
+```
+
 ## CI builds (GitHub Actions)
 * **Nightly** — built on check in (and on demand via the Actions "Run workflow" button) from `Development` (XTEngine `Development`). Published to the rolling [`nightly` release](https://github.com/jcfain/XTPlayer/releases/tag/nightly).
 * **Release** — built from `main` (XTEngine `main`) whenever a `v*` tag is pushed (`git tag v0.6.10 && git push origin v0.6.10`).
 * Artifacts: Linux x86_64 + aarch64 AppImages, Windows x86_64 zip, macOS universal (arm64 + x86_64) DMG. All bundle an AV1-capable FFmpeg build (dav1d/aom + hwaccel)
-* The Angular web bundle is built in CI from `XTEngine/src/wwwsrc` — no manual www deploy/commit needed.
+* CI applies `patches/xtengine-web-library.patch` to XTEngine before building the engine and its Angular web bundle.
 
 ## Building from source
+
+XTPlayer and XTEngine should be sibling checkouts. From the XTPlayer checkout, run `git -C ../XTEngine apply ../XTPlayer/patches/xtengine-web-library.patch` before building. The patch was developed against XTEngine commit `4165b991b208d15b06147618138461857c11058c`. Build the web bundle with `npm ci` and `npm run build -- --configuration production` in XTEngine/src/wwwsrc, then copy the contents of dist/xtp-web/browser into XTEngine/src/www.
+
      1. Download and install the following apps
           *  QT Creator Community Open source edition: https://www.qt.io/download 
              During installation, make sure to get Qt 6.11. with the aditional libraries: HTTP Server, Serial port, Speech, Connectivity, MultiMedia, Image formats, Wayland(Linux) and WebSockets.
@@ -98,4 +136,3 @@ The **Flatpak** is self-contained: it runs on the `org.freedesktop.Platform` bas
       7. Do the same for XTEngine but set it to "path to"git/XTEngine/build-release.
       8. Do the same for the debug build if you want to build debug.
       9. You should be able to build now.
-    

@@ -1,0 +1,2158 @@
+diff --git a/src/lib/handler/funscripthandler.cpp b/src/lib/handler/funscripthandler.cpp
+index 213b046..023037b 100644
+--- a/src/lib/handler/funscripthandler.cpp
++++ b/src/lib/handler/funscripthandler.cpp
+@@ -1,6 +1,7 @@
+ #include "funscripthandler.h"
+ 
+ #include <qmath.h>
++#include <QSet>
+ #include "xmediastatehandler.h"
+ #include "../tool/file-util.h"
+ 
+@@ -316,6 +317,30 @@ void FunscriptHandler::parseScriptInfo(ScriptInfo& script)
+     parseScriptInfo(json, script);
+ }
+ 
++QJsonObject FunscriptHandler::countLibraryActions(const QString &scriptBase)
++{
++    const QString path = scriptBase + ".funscript";
++    if (!QFileInfo::exists(path))
++        return {};
++    const auto main = readScriptJson(path);
++    const auto channels = main[m_sfmaJSONObjectName].toObject();
++    const auto stroke = channels.contains("stroke") ? channels["stroke"].toObject() : main;
++    if (!stroke["actions"].isArray())
++        return {};
++
++    QHash<qint64, int> actions;
++    jsonToFunscript(stroke, actions);
++    // Average over the full script, omitting only empty five-second sections.
++    // Count each timestamp once, just as the playback parser does.
++    constexpr qint64 sectionMs = 5000;
++    QSet<qint64> active;
++    for (auto it = actions.cbegin(); it != actions.cend(); ++it)
++        active.insert(it.key() / sectionMs);
++    const qint64 activeMs = active.size() * sectionMs;
++    const auto rate = activeMs ? qRound64(actions.size() * 60000.0 / activeMs) : 0;
++    return {{"linear", qint64(actions.size())}, {"activeMs", activeMs}, {"perMinute", rate}};
++}
++
+ void FunscriptHandler::setFunscriptSettings(const Track& channelName, Funscript &funscript)
+ {
+     funscript.settings.channel = channelName;
+diff --git a/src/lib/handler/funscripthandler.h b/src/lib/handler/funscripthandler.h
+index 75565c2..4eba1be 100644
+--- a/src/lib/handler/funscripthandler.h
++++ b/src/lib/handler/funscripthandler.h
+@@ -67,6 +67,7 @@ public:
+     static QJsonObject readScriptJson(QString scriptPath);
+     static void parseScriptInfo(const QJsonObject& json, ScriptInfo& script);
+     static void parseScriptInfo(ScriptInfo& script);
++    static QJsonObject countLibraryActions(const QString &scriptBase);
+     static void jsonToFunscript(const QJsonObject& json, FunscriptMetadata& metadata);
+ 
+ private:
+@@ -82,7 +83,7 @@ private:
+     static QJsonObject readJson(QByteArray data);
+     void jsonToFunscript(QJsonObject json);
+     void jsonToFunscript(const QJsonObject& json, Funscript& funscript);
+-    void jsonToFunscript(const QJsonObject& json, QHash<qint64, int>& actions);
++    static void jsonToFunscript(const QJsonObject& json, QHash<qint64, int>& actions);
+     void setFunscriptSettings(const Track& channelName, Funscript& funscript);
+     qint64 findClosest(const qint64& value, const QList<qint64>& a);
+     void calculateSpeedModifier(int& interval);
+diff --git a/src/lib/handler/httphandler.cpp b/src/lib/handler/httphandler.cpp
+index 666ae0b..5aa9335 100644
+--- a/src/lib/handler/httphandler.cpp
++++ b/src/lib/handler/httphandler.cpp
+@@ -1,9 +1,11 @@
+ #include "httphandler.h"
+ #include <QUuid>
++#include <QCryptographicHash>
+ #include <QNetworkCookie>
+ #include <QUrlQuery>
+ #include <memory>
+ #include "../tool/transcoder.h"
++#include "../tool/file-util.h"
+ #include "../tool/imagefactory.h"
+ #include "settingshandler.h"
+ #include "funscripthandler.h"
+@@ -438,6 +440,7 @@ HttpHandler::HttpHandler(MediaLibraryHandler* mediaLibraryHandler, QObject *pare
+     _server->route("^/media/(.*\\.(("+SettingsHandler::getSubtitleExtensions().join("|")+")$))?[.]*$", QHttpServerRequest::Method::Get, this, &HttpHandler::handleSubtitle);
+     _server->route("^/exported/(.*\\.((json)$))?[.]*$", QHttpServerRequest::Method::Get, this, &HttpHandler::handleDownloadExported);
+     _server->route("^/media$", QHttpServerRequest::Method::Get, this, &HttpHandler::handleMediaList);
++    _server->route("^/media-action-counts$", QHttpServerRequest::Method::Get, this, &HttpHandler::handleMediaActionCounts);
+     _server->route("^/thumb/.*$", QHttpServerRequest::Method::Get, this, &HttpHandler::handleThumbFile);
+     _server->route("^/funscript/(.*\\.((funscript)$))?[.]*$", QHttpServerRequest::Method::Get, this, &HttpHandler::handleFunscriptFile);
+     _server->route("^/deotest$", QHttpServerRequest::Method::Get, this, &HttpHandler::handleDeo);
+@@ -1240,6 +1243,19 @@ QJsonObject HttpHandler::createMediaObject(const LibraryListItem27& item, QStrin
+     relativePath = relativePath.replace(item.libraryPath +"/", "");
+     object["path"] = hostAddress + "media/" + QString(QUrl::toPercentEncoding(relativePath));
+     object["relativePath"] = "/" + QString(QUrl::toPercentEncoding(relativePath));
++    if (!item.libraryPath.isEmpty()) {
++        const QDir root(item.libraryPath);
++        const QString rootPath = root.absolutePath();
++        const QString relativeFolder = root.relativeFilePath(QFileInfo(item.path).absolutePath());
++        if (!QDir::isAbsolutePath(relativeFolder) && relativeFolder != ".." && !relativeFolder.startsWith("../")) {
++            const auto folders = relativeFolder == "." ? QStringList{} : relativeFolder.split('/');
++            object["libraryFolder"] = QJsonObject{
++                {"rootId", QString::fromLatin1(QCryptographicHash::hash(rootPath.toUtf8(), QCryptographicHash::Sha256).toHex())},
++                {"rootName", root.dirName().isEmpty() ? rootPath : root.dirName()},
++                {"folders", QJsonArray::fromStringList(folders)}
++            };
++        }
++    }
+     if(!item.metadata.subtitle.isEmpty())
+     {
+         QString relativeSubtitlePath = item.metadata.subtitle;
+@@ -1263,6 +1279,7 @@ QJsonObject HttpHandler::createMediaObject(const LibraryListItem27& item, QStrin
+     object["isMFS"] = item.metadata.isMFS;
+     object["tooltip"] = item.metadata.toolTip;
+     object["hasScript"] = !item.script.isEmpty() || !item.zipFile.isEmpty();
++    object["hasActionCounts"] = !item.script.isEmpty() || item.metadata.isMFS || item.metadata.isSFMA;
+     object["thumbState"] = (int)item.thumbState;
+     object["thumbFileLoading"] = LOADING_IMAGE;
+     object["thumbFileLoadingCurrent"] = LOADING_CURRENT_IMAGE;
+@@ -1294,6 +1311,22 @@ QJsonObject HttpHandler::createMediaObject(const LibraryListItem27& item, QStrin
+     return object;
+ }
+ 
++QFuture<QHttpServerResponse> HttpHandler::handleMediaActionCounts(const QHttpServerRequest &request)
++{
++    using Status = QHttpServerResponse::StatusCode;
++    if (!isAuthenticated(request))
++        return QtFuture::makeReadyValueFuture(QHttpServerResponse(Status::Unauthorized));
++
++    const QString id = QUrlQuery(request.url()).queryItemValue("id", QUrl::FullyDecoded);
++    const auto item = _mediaLibraryHandler->getLibraryCache()->copyItemByID(id);
++    if (!item || item->libraryPath.isEmpty())
++        return QtFuture::makeReadyValueFuture(QHttpServerResponse(Status::NotFound));
++
++    const QString scriptBase = item->script.isEmpty() ? item->pathNoExtension : XFileUtil::getPathNoExtension(item->script);
++    return QtConcurrent::run([scriptBase]() {
++        return QHttpServerResponse(FunscriptHandler::countLibraryActions(scriptBase));
++    });
++}
+ 
+ void HttpHandler::handleHereSphere(const QHttpServerRequest &request, QHttpServerResponder &responder)
+ {
+diff --git a/src/lib/handler/httphandler.h b/src/lib/handler/httphandler.h
+index 17d6ea4..84a7f9e 100644
+--- a/src/lib/handler/httphandler.h
++++ b/src/lib/handler/httphandler.h
+@@ -74,6 +74,7 @@ public:
+     // Transcoder::probeDuration.
+     void handleTranscodeDuration(const QHttpServerRequest &req, QHttpServerResponder &responder);
+     void handleMediaList(const QHttpServerRequest &req, QHttpServerResponder &responder);
++    QFuture<QHttpServerResponse> handleMediaActionCounts(const QHttpServerRequest &req);
+     QHttpServerResponse handleThumbFile(const QHttpServerRequest &req);
+     void handleFunscriptFile(const QHttpServerRequest &req, QHttpServerResponder &responder);
+     void handleSettings(const QHttpServerRequest &req, QHttpServerResponder &responder);
+diff --git a/src/lib/handler/settingshandler.cpp b/src/lib/handler/settingshandler.cpp
+index fc3ef4f..41b8ce7 100644
+--- a/src/lib/handler/settingshandler.cpp
++++ b/src/lib/handler/settingshandler.cpp
+@@ -1,4 +1,10 @@
+ #include "settingshandler.h"
++#include <QCryptographicHash>
++#include <QRegularExpression>
++#include <QTemporaryDir>
++#include <QSaveFile>
++#include <QLockFile>
++#include <stdexcept>
+ 
+ #include "../tool/file-util.h"
+ #include "../tool/migration.h"
+@@ -56,6 +62,135 @@ SettingsHandler::~SettingsHandler()
+         m_syncFuture.waitForFinished();
+ }
+ 
++bool SettingsHandler::setInstanceProfile(const QString &profile)
++{
++    static const QRegularExpression validProfile("^[a-z0-9][a-z0-9_-]{0,63}\\z");
++    if (!validProfile.match(profile).hasMatch())
++        return false;
++    m_instanceProfile = profile;
++    return true;
++}
++
++namespace {
++// Read a second path so QSettings cannot satisfy verification from its write cache.
++bool verifiedExport(QSettings &source, const QString &path, QSettings::Format format)
++{
++    if (format == QSettings::NativeFormat)
++        format = QSettings::IniFormat;
++    const auto keys = source.allKeys();
++    if (keys.isEmpty() || source.status() != QSettings::NoError ||
++        QFileInfo(path).absoluteFilePath() == QFileInfo(source.fileName()).absoluteFilePath())
++        return false;
++    QTemporaryDir scratch(QFileInfo(path).absolutePath() + "/.xtp-XXXXXX");
++    if (!scratch.isValid())
++        return false;
++    const QString staged = scratch.filePath("staged");
++    const QString check = scratch.filePath("readback");
++    {
++        QSettings writer(staged, format);
++        SettingsHandler::copy(&source, &writer);
++        writer.sync();
++        if (writer.status() != QSettings::NoError || source.status() != QSettings::NoError)
++            return false;
++    }
++    if (!QFile::copy(staged, check))
++        return false;
++    QSettings reader(check, format);
++    reader.setFallbacksEnabled(false);
++    if (reader.allKeys() != keys || reader.status() != QSettings::NoError)
++        return false;
++    if (source.contains("availableChannels") &&
++        reader.value("availableChannels").toJsonObject() != source.value("availableChannels").toJsonObject())
++        return false;
++    if (reader.value("selectedChannelProfile") != source.value("selectedChannelProfile"))
++        return false;
++    QFile file(check);
++    if (!file.open(QIODevice::ReadOnly) || file.size() <= 0)
++        return false;
++    const auto bytes = file.readAll();
++    QSaveFile out(path);
++    if (bytes.size() != file.size() || !out.open(QIODevice::WriteOnly) ||
++        out.write(bytes) != bytes.size() || !out.commit())
++        return false;
++    QFile saved(path);
++    return saved.open(QIODevice::ReadOnly) && saved.readAll() == bytes;
++}
++
++void checkProfiles(QSettings &store)
++{
++    const auto profiles = store.value("availableChannels").toJsonObject();
++    if (store.status() != QSettings::NoError)
++        throw std::runtime_error("Cannot read XTPlayer settings. Check the settings file and backups.");
++    if (!store.contains("availableChannels")) {
++        if (!store.value("selectedChannelProfile").toString().isEmpty())
++            throw std::runtime_error("Missing channel profiles. Restore a verified backup before continuing.");
++        return;
++    }
++    if (profiles.isEmpty())
++        throw std::runtime_error("Empty channel profiles. Restore a verified backup before continuing.");
++    for (const auto &name : profiles.keys()) {
++        const auto stroke = profiles[name].toObject()["L0"].toObject();
++        if (stroke["channel"].toString() != "L0" || stroke["max"].toInt() <= stroke["min"].toInt())
++            throw std::runtime_error("Damaged channel profiles. Restore a verified backup before continuing.");
++    }
++}
++
++void protectSettings(const QString &dir, const QString &profile)
++{
++    const QString path = dir + "/settings.ini";
++    QDir backups(dir + "/backups");
++    if (!backups.mkpath("."))
++        throw std::runtime_error("Cannot create the profile backup directory.");
++    const bool exists = QFileInfo::exists(path);
++    std::unique_ptr<QSettings> source;
++    if (exists) {
++        source = std::make_unique<QSettings>(path, QSettings::IniFormat);
++    } else {
++#ifdef Q_OS_WIN
++        if (profile != "web-library")
++            return;
++        // First launch only. The original store is never passed to Load or Save.
++        const QString base = QCoreApplication::applicationDirPath();
++        if (QFileInfo::exists(base + "/settings.json"))
++            source = std::make_unique<QSettings>(base + "/settings.json", JSONSettingsFormatter::JsonFormat);
++        else if (QFileInfo::exists(base + "/settings.ini"))
++            source = std::make_unique<QSettings>(base + "/settings.ini", QSettings::IniFormat);
++        else
++            source = std::make_unique<QSettings>(ORGANIZATION_NAME, APPLICATION_NAME);
++#else
++        return;
++#endif
++    }
++    source->setFallbacksEnabled(false);
++    checkProfiles(*source);
++    if (source->allKeys().isEmpty()) {
++        if (exists)
++            throw std::runtime_error("The isolated settings file is empty. Check the backups folder.");
++        return;
++    }
++    const auto stamp = QDateTime::currentDateTimeUtc().toString("yyyyMMdd-HHmmss-zzz");
++    const QString backup = backups.filePath((exists ? "startup-" : "original-") + stamp + ".ini");
++    if (!verifiedExport(*source, backup, QSettings::IniFormat))
++        throw std::runtime_error("Cannot verify the settings backup. Startup stopped before loading settings.");
++    if (!exists) {
++        QTemporaryDir scratch(dir + "/.seed-XXXXXX");
++        if (!scratch.isValid())
++            throw std::runtime_error("Cannot create isolated settings.");
++        QSettings seed(scratch.filePath("seed.ini"), QSettings::IniFormat);
++        SettingsHandler::copy(source.get(), &seed);
++        seed.setValue("httpPort", source->value("httpPort").toInt() == 8091 ? 8092 : 8091);
++        seed.setValue("settings/settingsBackupDirectory", backups.absolutePath());
++        seed.setValue("settingsBackupDirectory", backups.absolutePath());
++        seed.sync();
++        if (!verifiedExport(seed, path, QSettings::IniFormat))
++            throw std::runtime_error("Cannot verify isolated settings.");
++    }
++    const auto files = backups.entryList({"startup-*.ini"}, QDir::Files, QDir::Name | QDir::Reversed);
++    for (int i = 10; i < files.size(); ++i)
++        backups.remove(files.at(i));
++}
++}
++
+ void SettingsHandler::init(QObject* parent)
+ {
+     QString appPath = QString(qgetenv("APPIMAGE"));
+@@ -75,12 +210,24 @@ void SettingsHandler::init(QObject* parent)
+     _appdataLocation = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+     if(_appdataLocation.isEmpty())
+         _appdataLocation = _applicationDirPath;
++    if (!m_instanceProfile.isEmpty())
++        _appdataLocation += "/profiles/" + m_instanceProfile;
+     QDir dir(_appdataLocation);
+     if (!dir.exists())
+         dir.mkpath(_appdataLocation);
+     if(!settings)
+     {
+-        if(QFile::exists(_applicationDirPath + "/settings.json"))
++        if (!m_instanceProfile.isEmpty())
++        {
++            static QLockFile profileLock(_appdataLocation + "/instance.lock");
++            profileLock.setStaleLockTime(0);
++            if (!profileLock.tryLock())
++                throw std::runtime_error("Profile already open or inaccessible. Close the other instance or choose a separate profile.");
++            protectSettings(_appdataLocation, m_instanceProfile);
++            settings = new QSettings(_appdataLocation + "/settings.ini", QSettings::IniFormat, parent);
++            settings->setFallbacksEnabled(false);
++        }
++        else if(QFile::exists(_applicationDirPath + "/settings.json"))
+         {
+             m_isPortable = true;
+             LogHandler::Debug("Found local json. Loading settings from it: "+_applicationDirPath + "/settings.json");
+@@ -151,7 +298,8 @@ void SettingsHandler::Load(QSettings* settingsToLoadFrom)
+         {
+             settingsToLoadFrom->remove("version");
+         }
+-        QString exportDirectory = settingsToLoadFrom->value(SettingKeys::settingsBackupDirectory, _applicationDirPath).toString();
++        const auto defaultExportDirectory = m_instanceProfile.isEmpty() ? _applicationDirPath : _appdataLocation;
++        QString exportDirectory = settingsToLoadFrom->value(SettingKeys::settingsBackupDirectory, defaultExportDirectory).toString();
+         //if(settingsVersion < XTEVersionNum)
+         if(versionLess(settingsVersionMajor, settingsVersionMinor, settingsVersionRevision, settingsVersionPhase))
+         {
+@@ -1536,7 +1684,7 @@ void SettingsHandler::Clear()
+     _saveOnExit = false;
+     settings->clear();
+     settings->sync();
+-    if(!m_isPortable) {
++    if(!m_isPortable && m_instanceProfile.isEmpty()) {
+ #if defined(Q_OS_WIN)
+         QSettings("HKEY_CURRENT_USER\\SOFTWARE\\" ORGANIZATION_NAME, QSettings::NativeFormat).remove("");
+ #elif defined(Q_OS_LINUX) || defined(Q_OS_MAC)
+@@ -1628,6 +1776,16 @@ bool SettingsHandler::Import(QString file, QSettings::Format format)
+     //     emit instance()->settingsImported("Settings Import: Status error: "+ QString::number(settingsImport.status()), file, false);
+     //     return false;
+     // }
++    if (settingsImport.allKeys().isEmpty() || settingsImport.status() != QSettings::NoError)
++        return false;
++    try {
++        checkProfiles(settingsImport);
++    } catch (const std::runtime_error &error) {
++        emit instance()->settingsImported(QString::fromUtf8(error.what()), file, false);
++        return false;
++    }
++    if (!m_instanceProfile.isEmpty() && !ExportQuick(_appdataLocation + "/backups", QSettings::IniFormat))
++        return false;
+     settings->clear();
+     copy(&settingsImport, settings);
+     settings->sync();
+@@ -1676,43 +1834,11 @@ bool SettingsHandler::Export(QString file, QSettings::Format format, QSettings*
+         emit instance()->settingsExported(tr("Settings Export: Invalid path: empty file file path"), file, false);
+         return false;
+     }
+-    // auto fileInfo = QFileInfo(file);
+-    QFile fileTest(file);
+-    QFile::OpenMode mode;
+-    mode.setFlag(QFile::OpenModeFlag::WriteOnly);
+-    if(!fileTest.open(mode)) {
+-        LogHandler::Error(tr("Settings Export: Invalid path: not writable"));
+-        emit instance()->messageSend(tr("Settings Export: Invalid path: not writable"), XLogLevel::Critical);
+-        emit instance()->settingsExported(tr("Settings Export: Invalid path: not writable"), file, false);
+-        return false;
+-    }
+-    fileTest.close();
+-    // // auto dirFilter = fileInfo.absoluteDir();
+-    // // if(!dirFilter.filter().testFlag(QDir::Filter::Writable))
+-    // // {
+-    // //     LogHandler::Error("Settings Export: Invalid path: not writable");
+-    // //     emit instance()->messageSend("Settings Export: Invalid path: not writable", XLogLevel::Critical);
+-    // //     return false;
+-    // // }
+-    // if(fileInfo.isDir()) {
+-    //     if(!file.endsWith(QDir::separator()))
+-    //     {
+-    //         file += QDir::separator();
+-    //     }
+-    //     file += "settings_export-"+XTEVersion + (format == QSettings::Format::IniFormat ? ".ini" : ".json");
+-    // }
+-    QSettings settingsExport(file, format);
+-    settingsExport.clear();
+-    // Commenting out because saving before the settings is loded overwrites whats in the file with the uninitialized values.
+-    // This only happens when exporting at the start of loading to retain an older versions values..
+-    // Save(settingsToExport);
+-    copy(settingsToExport, &settingsExport);
+-    settingsExport.sync();
+-    if(!QFileInfo::exists(file))
+-    {
+-        LogHandler::Error(tr("Settings Export: Exported file does not exist"));
+-        emit instance()->messageSend(tr("Settings Export: Exported file does not exist"), XLogLevel::Critical);
+-        emit instance()->settingsExported(tr("Settings Export: Exported file does not exist"), file, false);
++    if (!verifiedExport(*settingsToExport, file, format)) {
++        const QString error = tr("Settings export failed verification");
++        LogHandler::Error(error);
++        emit instance()->messageSend(error, XLogLevel::Critical);
++        emit instance()->settingsExported(error, file, false);
+         return false;
+     }
+     emit instance()->settingsExported("Settings Exported", file, true);
+@@ -1732,6 +1858,8 @@ bool SettingsHandler::ExportQuick(QString file, QSettings::Format format, QSetti
+         settingsToExport = settings;
+     }
+ 
++    if (settingsBackupDirectory.isEmpty() && !m_instanceProfile.isEmpty())
++        settingsBackupDirectory = _appdataLocation + "/backups";
+     if(settingsBackupDirectory.isEmpty())
+     {
+         LogHandler::Error(tr("Settings Export: Invalid path: empty file path"));
+@@ -2153,12 +2281,16 @@ int SettingsHandler::getTCodePadding()
+ 
+ QString SettingsHandler::getSelectedThumbsDir()
+ {
++    if (!m_instanceProfile.isEmpty())
++        return _appdataLocation + "/thumbs/";
+     auto customThumbDirExists  = !_selectedThumbsDir.isEmpty() && QFileInfo::exists(_selectedThumbsDir);
+     return (customThumbDirExists ? _selectedThumbsDir + "/" : _appdataLocation + "/thumbs/");
+ }
+ 
+ QString SettingsHandler::getManagedThumbPathNoExtension(const LibraryListItem27* item)
+ {
++    if (!m_instanceProfile.isEmpty())
++        return getSelectedThumbsDir() + QString::fromLatin1(QCryptographicHash::hash(item->path.toUtf8(), QCryptographicHash::Sha256).toHex());
+     return getSelectedThumbsDir() + item->nameNoExtension;
+ }
+ 
+@@ -2182,7 +2314,7 @@ void SettingsHandler::setUseMediaDirForThumbs(bool value)
+ }
+ bool SettingsHandler::getUseMediaDirForThumbs()
+ {
+-    return _useMediaDirForThumbs;
++    return m_instanceProfile.isEmpty() && _useMediaDirForThumbs;
+ }
+ 
+ ConnectionInterface SettingsHandler::getSelectedOutputDevice()
+@@ -3619,6 +3751,7 @@ void SettingsHandler::setForceMetaDataFullProcessComplete()
+ 
+ QSettings* SettingsHandler::settings;
+ bool SettingsHandler::m_isPortable = false;
++QString SettingsHandler::m_instanceProfile;
+ bool SettingsHandler::m_isAppImage = false;
+ QString SettingsHandler::m_appimageMountDir;
+ QMap<QString, QVariant> SettingsHandler::m_changedSettings;
+diff --git a/src/lib/handler/settingshandler.h b/src/lib/handler/settingshandler.h
+index f75bd7f..56c6e93 100644
+--- a/src/lib/handler/settingshandler.h
++++ b/src/lib/handler/settingshandler.h
+@@ -76,6 +76,7 @@ public:
+ 
+     static void setSaveOnExit(bool enabled);
+     static bool getFirstLoad();
++    static bool setInstanceProfile(const QString &profile);
+     static void init(QObject* parent = nullptr);
+     static void Load(QSettings* settingsToLoadFrom = 0);
+     static void Save(QSettings* settingsToSaveTo = 0);
+@@ -531,6 +532,7 @@ private:
+     SettingsHandler();
+     ~SettingsHandler();
+     static bool m_isPortable;
++    static QString m_instanceProfile;
+     static bool m_isAppImage;
+     static QString m_appimageMountDir;
+     static QMap<QString, QVariant> m_changedSettings;
+diff --git a/src/lib/handler/tcodehandler.cpp b/src/lib/handler/tcodehandler.cpp
+index 243b597..1941998 100644
+--- a/src/lib/handler/tcodehandler.cpp
++++ b/src/lib/handler/tcodehandler.cpp
+@@ -319,7 +319,7 @@ QString TCodeHandler::getRunningHome()
+     return tcode;
+ }
+ 
+-QString TCodeHandler::getAllHome()
++QString TCodeHandler::getAllHome(int strokePercent)
+ {
+     QString tcode;
+     auto axisKeys = TCodeChannelLookup::getChannels();
+@@ -328,6 +328,13 @@ QString TCodeHandler::getAllHome()
+         auto channel = TCodeChannelLookup::getChannel(axis);
+         if(channel->Type == ChannelType::HalfOscillate || channel->Type == ChannelType::None )
+             continue;
++        if (axis == TCodeChannelLookup::Stroke() && strokePercent >= 0 && strokePercent <= 100) {
++            const int position = calculateRange(axis.toUtf8().constData(), strokePercent);
++            if (!tcode.isEmpty())
++                tcode += " ";
++            tcode += channel->Channel + QString::number(position).rightJustified(SettingsHandler::getTCodePadding(), '0') + "S1000";
++            continue;
++        }
+         getChannelHome(channel, tcode);
+     }
+     return tcode;
+diff --git a/src/lib/handler/tcodehandler.h b/src/lib/handler/tcodehandler.h
+index c773759..b2872a5 100644
+--- a/src/lib/handler/tcodehandler.h
++++ b/src/lib/handler/tcodehandler.h
+@@ -20,7 +20,7 @@ public:
+     QString funscriptToTCode(QMap<QString, std::shared_ptr<FunscriptAction>> actions, qint64 referenceTime, bool paused = false);
+     int calculateRange(const char* channel, int rawValue);
+     QString getRunningHome();
+-    QString getAllHome();
++    QString getAllHome(int strokePercent = -1);
+     QString getSwitchedHome();
+     QString getChannelHome(QString channel);
+     QString getDelayedActions(qint64 referenceTime);
+diff --git a/src/lib/handler/websockethandler.cpp b/src/lib/handler/websockethandler.cpp
+index 66a65de..3abbf21 100644
+--- a/src/lib/handler/websockethandler.cpp
++++ b/src/lib/handler/websockethandler.cpp
+@@ -1,4 +1,5 @@
+ #include "websockethandler.h"
++#include "tcodehandler.h"
+ #include "settingshandler.h"
+ #include <QAbstractSocket>
+ #include <QDateTime>
+@@ -149,6 +150,9 @@ void WebSocketHandler::processTextMessage(QString message)
+     if (command == "ping") {
+         // Client keep-alive; reply so the client knows the server is alive.
+         sendCommand("pong", QString(), client);
++    } else if (command == "homeStrokeNinety") {
++        TCodeHandler handler;
++        emit tcode(handler.getAllHome(90));
+     } else if (command == "tcode") {
+         QString commandMessage = json["message"].toString();
+         emit tcode(commandMessage);
+diff --git a/src/lib/tool/medialibrarycache.cpp b/src/lib/tool/medialibrarycache.cpp
+index e9aaa15..3a25950 100644
+--- a/src/lib/tool/medialibrarycache.cpp
++++ b/src/lib/tool/medialibrarycache.cpp
+@@ -121,6 +121,16 @@ LibraryListItem27* MediaLibraryCache::findItemByID(const QString &value)
+         return &m_items[itr - m_items.begin()];
+     return 0;
+ }
++
++std::optional<LibraryListItem27> MediaLibraryCache::copyItemByID(const QString &value)
++{
++    const QReadLocker locker(&m_mutex);
++    for (const auto &item : m_items) {
++        if (item.ID == value)
++            return item;
++    }
++    return std::nullopt;
++}
+ int MediaLibraryCache::findItemIndexByID(const QString &value)
+ {
+     const QReadLocker locker(&m_mutex);
+diff --git a/src/lib/tool/medialibrarycache.h b/src/lib/tool/medialibrarycache.h
+index 813425d..290ceb1 100644
+--- a/src/lib/tool/medialibrarycache.h
++++ b/src/lib/tool/medialibrarycache.h
+@@ -3,6 +3,7 @@
+ #define MEDIALIBRARYCACHE_H
+ 
+ #include <QReadWriteLock>
++#include <optional>
+ 
+ #include "../struct/LibraryListItem27.h"
+ 
+@@ -31,6 +32,7 @@ public:
+     void clear();
+     float getProgress(const LibraryListItem27 &value);
+     LibraryListItem27* findItemByID(const QString &value);
++    std::optional<LibraryListItem27> copyItemByID(const QString &value);
+     LibraryListItem27* findItemByNameNoExtension(const QString &value);
+     LibraryListItem27* findItemByName(const QString &value);
+     LibraryListItem27* findItemByMediaPath(const QString &value);
+diff --git a/src/tests/t_funscripthandler.cpp b/src/tests/t_funscripthandler.cpp
+index 1fcc1e6..495c036 100644
+--- a/src/tests/t_funscripthandler.cpp
++++ b/src/tests/t_funscripthandler.cpp
+@@ -11,6 +11,55 @@
+ 
+ #include "lib/handler/funscripthandler.h"
+ #include "lib/lookup/tcodechannellookup.h"
++#include "lib/tool/file-util.h"
++
++void T_FunscriptHandler::countsLinearAndSeparateTracks()
++{
++    const QJsonObject first{{"at", 0}, {"pos", 10}};
++    const QJsonObject second{{"at", 500}, {"pos", 90}};
++    const QJsonObject embedded{{"actions", QJsonArray{first, second}}};
++    const QJsonObject root{
++        {"actions", QJsonArray{first}},
++        {"channels", QJsonObject{{"stroke", embedded}, {"twist", embedded}, {"roll", embedded}}}
++    };
++    const QString main = writeScriptFile(root);
++    QVERIFY(!main.isEmpty());
++    const QString base = XFileUtil::getPathNoExtension(main);
++    QVERIFY(QFile::rename(writeScript({{0, 0}, {0, 1}}), base + ".twist.funscript"));
++    QVERIFY(QFile::rename(writeScript({{0, 0}}), base + " alternate.funscript"));
++
++    const auto counts = FunscriptHandler::countLibraryActions(base);
++    QCOMPARE(counts["linear"].toInt(-1), 2);
++    QCOMPARE(counts["perMinute"].toInt(), 24);
++
++    const auto twistOnly = writeScriptFile({{"channels", QJsonObject{{"twist", embedded}}}});
++    QVERIFY(FunscriptHandler::countLibraryActions(XFileUtil::getPathNoExtension(twistOnly)).isEmpty());
++}
++
++void T_FunscriptHandler::countsLegacyAndEmptyScripts()
++{
++    const auto measure = [this](const QList<QPair<qint64, int>> &actions) {
++        return FunscriptHandler::countLibraryActions(XFileUtil::getPathNoExtension(writeScript(actions)));
++    };
++    // Two slow sections and a faster one, separated by a long empty interval.
++    const auto mixed = measure({{0, 0}, {5000, 100}, {120000, 0}, {121000, 100}, {122000, 0}, {123000, 100}});
++    QCOMPARE(mixed["linear"].toInt(), 6);
++    QCOMPARE(mixed["activeMs"].toInt(), 15000);
++    QCOMPARE(mixed["perMinute"].toInt(), 24);
++    QCOMPARE(measure({{0, 10}, {0, 20}})["perMinute"].toInt(), 12);
++    QCOMPARE(measure({})["perMinute"].toInt(-1), 0);
++
++    // One slow minute, a two-minute pause and one fast minute.
++    QList<QPair<qint64, int>> script;
++    for (int i = 0; i < 60; ++i)
++        script.append({i * 1000, i % 2 * 100});
++    for (int i = 0; i < 240; ++i)
++        script.append({180000 + i * 250, i % 2 * 100});
++    const auto full = measure(script);
++    QCOMPARE(full["activeMs"].toInt(), 120000);
++    QCOMPARE(full["perMinute"].toInt(), 150);
++    QVERIFY(FunscriptHandler::countLibraryActions(m_tempDir.filePath("missing")).isEmpty());
++}
+ 
+ void T_FunscriptHandler::initTestCase()
+ {
+@@ -475,4 +524,4 @@ void T_FunscriptHandler::readScriptJsonInvalidFile()
+ 
+     QJsonObject json = FunscriptHandler::readScriptJson(path);
+     QVERIFY(json.isEmpty());
+-}
+\ No newline at end of file
++}
+diff --git a/src/tests/t_funscripthandler.h b/src/tests/t_funscripthandler.h
+index dc65ca7..e1bde70 100644
+--- a/src/tests/t_funscripthandler.h
++++ b/src/tests/t_funscripthandler.h
+@@ -103,6 +103,8 @@ private slots:
+ 
+     // readScriptJson returns an empty object for an invalid file.
+     void readScriptJsonInvalidFile();
++    void countsLinearAndSeparateTracks();
++    void countsLegacyAndEmptyScripts();
+ 
+ private:
+     // Writes the given (at, pos) pairs as a funscript JSON file and returns
+@@ -123,4 +125,4 @@ private:
+     QTemporaryDir m_tempDir;
+ };
+ 
+-#endif // T_FUNSCRIPTHANDLER_H
+\ No newline at end of file
++#endif // T_FUNSCRIPTHANDLER_H
+diff --git a/src/tests/t_tcodehandler.cpp b/src/tests/t_tcodehandler.cpp
+index fe5a78f..545b42d 100644
+--- a/src/tests/t_tcodehandler.cpp
++++ b/src/tests/t_tcodehandler.cpp
+@@ -14,6 +14,23 @@ void T_TCodeHandler::initTestCase()
+     TCodeChannelLookup::resetLiveXRange();
+ }
+ 
++void T_TCodeHandler::homeStrokeNinety()
++{
++    TCodeHandler handler;
++    const auto normal = handler.getAllHome();
++    const auto stroke = handler.getChannelHome(TCodeChannelLookup::Stroke());
++    QVERIFY(!stroke.isEmpty());
++    QString expected = normal;
++    expected.replace(stroke, "L08999S1000");
++    QCOMPARE(handler.getAllHome(90), expected);
++    QCOMPARE(handler.getAllHome(), normal);
++    TCodeChannelLookup::setLiveXRangeMin(2000);
++    TCodeChannelLookup::setLiveXRangeMax(8000);
++    const auto limited = handler.getAllHome(90);
++    TCodeChannelLookup::resetLiveXRange();
++    QCOMPARE(limited, expected.replace("L08999S1000", "L07400S1000"));
++}
++
+ std::shared_ptr<FunscriptAction> T_TCodeHandler::makeAction(int pos, int interval,
+                                                             int lastPos, qint64 lastAt,
+                                                             int curPos, qint64 curAt,
+diff --git a/src/tests/t_tcodehandler.h b/src/tests/t_tcodehandler.h
+index 0e79983..858fe22 100644
+--- a/src/tests/t_tcodehandler.h
++++ b/src/tests/t_tcodehandler.h
+@@ -21,6 +21,7 @@ class T_TCodeHandler : public QObject
+ 
+ private slots:
+     void initTestCase();
++    void homeStrokeNinety();
+ 
+     // L0 + 4-digit position + I<interval> + G<gradient>.
+     void basicCommandFormat();
+diff --git a/src/wwwsrc/src/app/app.component.css b/src/wwwsrc/src/app/app.component.css
+index 74fee64..34e3d06 100644
+--- a/src/wwwsrc/src/app/app.component.css
++++ b/src/wwwsrc/src/app/app.component.css
+@@ -178,3 +178,16 @@ app-media-list {
+ app-script-status {
+   width: 50vw;
+ }
++
++.app-content .tools-hidden { display: none; }
++.player-tool {
++    min-height: 44px;
++    padding: 0 12px;
++    border: 1px solid #53667c;
++    background: #283140;
++    color: white;
++    border-radius: 10px;
++    font: 600 16px Arial;
++    cursor: pointer;
++}
++.player-tool:hover, .player-tool[aria-expanded="true"] { background: #285880; }
+diff --git a/src/wwwsrc/src/app/app.component.html b/src/wwwsrc/src/app/app.component.html
+index bc53145..0e6779e 100644
+--- a/src/wwwsrc/src/app/app.component.html
++++ b/src/wwwsrc/src/app/app.component.html
+@@ -22,15 +22,20 @@
+          instance that only shows while full screen, where it is the media
+          sheet's header - both share their UI state via
+          MediaToolbarStateService. -->
+-    <app-media-toolbar class="app-toolbar" [class.app-toolbar-hidden]="isFullScreen"></app-media-toolbar>
++    <app-media-toolbar class="app-toolbar" [class.app-toolbar-hidden]="isFullScreen">
++      @if (externalStreaming && suggestions.playingItemId) {
++        <button class="player-tool" [attr.aria-expanded]="playerToolsOpen" (click)="playerToolsOpen = !playerToolsOpen">Player</button>
++        <button class="player-tool" [attr.aria-expanded]="suggestions.expanded" (click)="suggestions.expanded = !suggestions.expanded">Similar</button>
++      }
++    </app-media-toolbar>
+ 
+     @if (externalStreaming) {
+-      <app-external-player></app-external-player>
++      <app-external-player [class.tools-hidden]="!playerToolsOpen"></app-external-player>
+     } @else {
+       <app-video-player></app-video-player>
+     }
+ 
+-    <app-video-suggestions></app-video-suggestions>
++    <app-video-suggestions #suggestions [class.tools-hidden]="externalStreaming && !suggestions.expanded"></app-video-suggestions>
+ 
+     <div class="app-body">
+       <ng-container #mediaListHost>
+diff --git a/src/wwwsrc/src/app/app.component.ts b/src/wwwsrc/src/app/app.component.ts
+index 9a29c26..7e9375e 100644
+--- a/src/wwwsrc/src/app/app.component.ts
++++ b/src/wwwsrc/src/app/app.component.ts
+@@ -72,6 +72,7 @@ export class AppComponent implements OnInit {
+   // instead of the in-page video player, so the compact external player
+   // component replaces the video player in the layout.
+   externalStreaming = false;
++  playerToolsOpen = false;
+   // True while a video is on screen. Drives the landscape split layout:
+   // with no video the media list takes the full width, and a playing video
+   // pushes the media list into a narrower column.
+diff --git a/src/wwwsrc/src/app/components/app-footer/app-footer.component.css b/src/wwwsrc/src/app/components/app-footer/app-footer.component.css
+index d831df3..6037f98 100644
+--- a/src/wwwsrc/src/app/components/app-footer/app-footer.component.css
++++ b/src/wwwsrc/src/app/components/app-footer/app-footer.component.css
+@@ -7,7 +7,7 @@
+ }
+ 
+ .footerSection {
+-    flex-basis: 33%;
++    flex: 0 1 auto;
+ }
+ 
+ /* Backend/long process progress, centred above the footer toolbar.
+diff --git a/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.css b/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.css
+index 6c9fafa..0ce57c4 100644
+--- a/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.css
++++ b/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.css
+@@ -26,6 +26,19 @@
+     }
+ }
+ 
++.home-ninety.icon-button {
++    width: auto;
++    min-width: 82px;
++    min-height: 40px;
++    padding: 0 10px;
++    gap: 5px;
++    border-radius: 20px;
++    background: #a4d5ff;
++    color: #0e2238;
++    font: bold 15px Arial;
++}
++.home-ninety:hover { outline: 2px solid white; }
++
+ .device-status-disconnected {
+     background-color: crimson;
+     color: black;
+diff --git a/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.html b/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.html
+index 7cc83ed..45e1c03 100644
+--- a/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.html
++++ b/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.html
+@@ -30,6 +30,10 @@
+ <button  title="Send TCode home" name="deviceHomeButton" class="icon-button icon-button--group" (click)="sendDeviceHome()">
+     <svg class="buttonImage" name="deviceHomeButtonImage"><use href="#home"></use></svg>
+ </button>
++<button type="button" title="Home all axes with linear at 90%" aria-label="Home all axes with linear at 90%"
++    name="deviceHomeNinetyButton" class="icon-button icon-button--group home-ninety" (click)="homeStrokeNinety()">
++    <svg class="buttonImage"><use href="#home"></use></svg>↑90%
++</button>
+ @if(!getDeviceLinkHidden()) {
+ <a [href]="getDeviceLink()" target="_blank">TCode device settings</a>
+ }
+\ No newline at end of file
+diff --git a/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.ts b/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.ts
+index 7d88c91..567b771 100644
+--- a/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.ts
++++ b/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.ts
+@@ -81,6 +81,10 @@ export class OutputDeviceToolsComponent implements OnInit {
+     }
+   }
+ 
++  homeStrokeNinety() {
++    this.websocketService.send('homeStrokeNinety');
++  }
++
+   sendDeviceHome() {
+     this.websocketService.sendDeviceHome();
+   }
+diff --git a/src/wwwsrc/src/app/components/external-player/external-player.component.css b/src/wwwsrc/src/app/components/external-player/external-player.component.css
+index 0ae198c..9a90bd2 100644
+--- a/src/wwwsrc/src/app/components/external-player/external-player.component.css
++++ b/src/wwwsrc/src/app/components/external-player/external-player.component.css
+@@ -3,7 +3,7 @@
+     opacity: 0 !important;
+ }
+ 
+-/* Compact player container: header + name/button row + heat map + script
++/* Compact player container: header + name/button row + script
+    status. Collapses to zero height (with the same fade as the video player)
+    when nothing is playing. */
+ .external-player-container {
+@@ -39,42 +39,6 @@
+     box-sizing: border-box;
+ }
+ 
+-/* Funscript heat map: spans the full view width. It is display only here
+-   (no seek on click - seeking drives the media player directly). */
+-.external-player-heatmap {
+-    position: relative;
+-    width: 100%;
+-    height: 20vh;
+-    background: black;
+-    overflow: hidden;
+-}
+-
+-.external-player-heatmap-svg {
+-    width: 100%;
+-    height: 100%;
+-}
+-
+-.external-player-heatmap-svg > svg {
+-    display: block;
+-    width: 100%;
+-    height: 100%;
+-}
+-
+-/* Blue progress line: mirrors the video player's .heatmap-progress-line. Its
+-   left offset is driven by the external player's reported time (see
+-   startPositionLineUpdates). */
+-.external-player-heatmap-line {
+-    position: absolute;
+-    top: 0;
+-    left: 0;
+-    height: 100%;
+-    width: 2px;
+-    margin-left: -1px;
+-    background: #00bfff;
+-    box-shadow: 0 0 4px #00bfff;
+-    pointer-events: none;
+-}
+-
+ /* Second line: the playing item's name (ellipsized). */
+ .external-player-info {
+     padding: 0px 15px;
+diff --git a/src/wwwsrc/src/app/components/external-player/external-player.component.html b/src/wwwsrc/src/app/components/external-player/external-player.component.html
+index 5d74159..8c91837 100644
+--- a/src/wwwsrc/src/app/components/external-player/external-player.component.html
++++ b/src/wwwsrc/src/app/components/external-player/external-player.component.html
+@@ -51,14 +51,7 @@
+     </button>
+   </div>
+ 
+-  @if (showHeatmap) {
+-    <div class="external-player-heatmap">
+-      <div class="external-player-heatmap-svg" [innerHTML]="heatmapSvgSafe"></div>
+-      <div #heatmapLine class="external-player-heatmap-line"></div>
+-    </div>
+-  }
+-
+-  <!-- Script status: under the heat map, full view width with a static
++  <!-- Script status: under the controls, full view width with a static
+        10vh height that scrolls on y. Opening it pushes the media list down
+        by exactly 10vh; the fixed height keeps it from resizing as channel
+        bars are added/removed internally. -->
+diff --git a/src/wwwsrc/src/app/components/external-player/external-player.component.ts b/src/wwwsrc/src/app/components/external-player/external-player.component.ts
+index 6552ce5..b3e0456 100644
+--- a/src/wwwsrc/src/app/components/external-player/external-player.component.ts
++++ b/src/wwwsrc/src/app/components/external-player/external-player.component.ts
+@@ -1,12 +1,10 @@
+-import { Component, OnInit, OnDestroy, ChangeDetectionStrategy, ElementRef, NgZone, ViewChild } from '@angular/core';
+-import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
++import { Component, OnInit, OnDestroy, ChangeDetectionStrategy } from '@angular/core';
+ 
+ import { Subscription } from 'rxjs';
+ import { VideoService } from '../../services/video.service';
+ import { MediaItem } from '../../models/interfaces';
+ import { WebsocketService } from '../../services/websocket.service';
+ import { MessageHandlerService } from '../../services/message-handler.service';
+-import { LocalSettingsService } from '../../services/local-settings.service';
+ import { MediaListService } from '../../services/media-list-service';
+ import { MediaItemPropertiesComponent } from '../media-item-properties/media-item-properties.component';
+ import { MediaItemAltScriptsComponent } from '../media-item-alt-scripts/media-item-alt-scripts.component';
+@@ -17,7 +15,7 @@ import { ServerService } from '../../services/server.service';
+ 
+ // Compact stand-in for the video player while media plays on the external
+ // player (see the "External player" local setting). It shows the playing
+-// item's name and heat map plus the player controls that do not drive the
++// item's name plus the player controls that do not drive the
+ // media player directly (play/pause, seek, volume, rate, prev/next and
+ // full screen are all absent).
+ @Component({
+@@ -42,22 +40,6 @@ export class ExternalPlayerComponent implements OnInit, OnDestroy {
+     hasTCodeCommands = false;
+     mediaSettingsOpen = false;
+     altScriptsOpen = false;
+-    heatmapSvg: string | null = null;
+-    // The heat map SVG is generated by the XTEngine server (trusted). It must
+-    // be marked safe because the HTML sanitizer only whitelists HTML elements
+-    // and would strip the svg/rect/path tags.
+-    heatmapSvgSafe: SafeHtml | null = null;
+-    disableHeatmap = false;
+-    get showHeatmap(): boolean {
+-        return !this.disableHeatmap && this.heatmapSvg !== null;
+-    }
+-    // Blue progress line over the heat map (see .external-player-heatmap-line).
+-    @ViewChild('heatmapLine') heatmapLineRef: ElementRef | null = null;
+-    private positionLineRafId: number | null = null;
+-    // Latest position reported by the external player (see
+-    // externalMediaPosition$) plus the local arrival time, so the rAF loop can
+-    // extrapolate smoothly between the ~10 Hz updates.
+-    private m_position = {time: 0, duration: 0, playing: false, playbackSpeed: 1, updatedAt: 0};
+     // Auto-advance: when the external player reaches the last few seconds of
+     // the video, start the next item in the displayed media list. The
+     // threshold pre-loads the next video so there is no gap at the end.
+@@ -69,14 +51,11 @@ export class ExternalPlayerComponent implements OnInit, OnDestroy {
+     private subscriptions: Subscription[] = [];
+ 
+     constructor(
+-        private localSettingsService: LocalSettingsService,
+         private webSocketService: WebsocketService,
+         private messageHandlerService: MessageHandlerService,
+         private videoService: VideoService,
+         private mediaListService: MediaListService,
+         private serverService: ServerService,
+-        private sanitizer: DomSanitizer,
+-        private ngZone: NgZone
+     ) {
+         this.subscriptions.push(
+             this.messageHandlerService.stopAllMedia$.subscribe(() => {
+@@ -99,31 +78,16 @@ export class ExternalPlayerComponent implements OnInit, OnDestroy {
+             this.videoService.playingMediaItem$.subscribe(v => {
+                 const previous = this.mediaItem;
+                 this.mediaItem = v;
+-                // Only drop the heat map when a *different* video starts (or
+-                // none). The playing item is re-emitted on metadata updates
+-                // for the same item, and those must not wipe a heat map that
+-                // just arrived.
+                 if (!v || !previous || v.id !== previous.id) {
+-                    this.setHeatmapSvg(null);
+-                    this.resetPosition();
+                     // A new video starts playing (or playback stops): (re)arm
+                     // the auto-advance for it.
+                     this.autoAdvanceArmed = v != null;
+                 }
+             }),
+-            this.localSettingsService.disableHeatmap$.subscribe(v => this.disableHeatmap = v),
+-            this.messageHandlerService.heatmap$.subscribe(v => this.setHeatmapSvg(v)),
+             this.messageHandlerService.externalMediaPosition$.subscribe(v => {
+                 if (!v) {
+                     return;
+                 }
+-                this.m_position = {
+-                    time: v.time,
+-                    duration: v.duration,
+-                    playing: v.playing,
+-                    playbackSpeed: v.playbackSpeed,
+-                    updatedAt: performance.now()
+-                };
+                 // Auto-advance: near the end of the video, start the next
+                 // displayed media list item. Requires playing (a pause near
+                 // the end must not advance) and is one-shot per video.
+@@ -134,64 +98,10 @@ export class ExternalPlayerComponent implements OnInit, OnDestroy {
+                 }
+             })
+         );
+-        this.startPositionLineUpdates();
+     }
+ 
+     ngOnDestroy(): void {
+         this.subscriptions.forEach(s => s.unsubscribe());
+-        this.stopPositionLineUpdates();
+-    }
+-
+-    setHeatmapSvg(svg: string | null): void {
+-        this.heatmapSvg = svg;
+-        this.heatmapSvgSafe = svg ? this.sanitizer.bypassSecurityTrustHtml(svg) : null;
+-    }
+-
+-    // The external player's position arrives in ~10 Hz websocket updates. Move
+-    // the heat map's blue progress line with requestAnimationFrame,
+-    // extrapolating between updates while playing (mirrors the video player's
+-    // startHeatmapLineUpdates). The style is written directly to the DOM
+-    // outside the Angular zone so it costs nothing per frame.
+-    private startPositionLineUpdates(): void {
+-        if (this.positionLineRafId !== null) {
+-            return;
+-        }
+-        this.ngZone.runOutsideAngular(() => {
+-            const tick = (): void => {
+-                this.positionLineRafId = requestAnimationFrame(tick);
+-                const line = this.heatmapLineRef?.nativeElement;
+-                const p = this.m_position;
+-                if (line && p.duration > 0) {
+-                    let current = p.time;
+-                    if (p.playing) {
+-                        current += (performance.now() - p.updatedAt) * p.playbackSpeed;
+-                    }
+-                    if (current < 0)
+-                        current = 0;
+-                    if (current > p.duration)
+-                        current = p.duration;
+-                    line.style.left = (current / p.duration) * 100 + '%';
+-                }
+-            };
+-            this.positionLineRafId = requestAnimationFrame(tick);
+-        });
+-    }
+-
+-    private stopPositionLineUpdates(): void {
+-        if (this.positionLineRafId !== null) {
+-            cancelAnimationFrame(this.positionLineRafId);
+-            this.positionLineRafId = null;
+-        }
+-    }
+-
+-    // Drop the reported position (a new video started or playback stopped) so
+-    // the line parks at 0 until the external player reports again.
+-    private resetPosition(): void {
+-        this.m_position = {time: 0, duration: 0, playing: false, playbackSpeed: 1, updatedAt: 0};
+-        const line = this.heatmapLineRef?.nativeElement;
+-        if (line) {
+-            line.style.left = '0%';
+-        }
+     }
+ 
+     // Hidden in the template for now (they need seeking in the external
+@@ -254,8 +164,6 @@ export class ExternalPlayerComponent implements OnInit, OnDestroy {
+             this.toggleMotionProfiles();
+         if (this.tcodeCommandsOpen)
+             this.toggleTCodeCommands();
+-        this.setHeatmapSvg(null);
+-        this.resetPosition();
+         this.videoService.stopVideo();
+     }
+ }
+\ No newline at end of file
+diff --git a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.css b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.css
+index 4b0752c..b81b28b 100644
+--- a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.css
++++ b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.css
+@@ -170,6 +170,18 @@
+     padding: 0;
+     filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.8));
+ }
++.media-thumb { container-type: inline-size; }
++.media-thumb-badge--actions {
++    top: 3%;
++    left: 2%;
++    padding: 1.4% 2%;
++    font-size: clamp(10px, 4.7cqw, 24px);
++    font-weight: 700;
++    color: #fff;
++    background: #075c56;
++    border-radius: 0.4em;
++    pointer-events: auto;
++}
+ .media-thumb-badge--alt {
+     bottom: 4px;
+     right: 4px;
+@@ -371,4 +383,4 @@
+ 
+ .media-item-playing .name {
+     color: var(--media-item-playing-color);
+-}
+\ No newline at end of file
++}
+diff --git a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.html b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.html
+index fc66ca5..eb68a95 100644
+--- a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.html
++++ b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.html
+@@ -25,6 +25,14 @@
+     <div class="media-overlay">
+       <span class="play-icon">&#9654;</span>
+     </div>
++    @if (actionCounts; as counts) {
++      <span class="media-thumb-badge media-thumb-badge--actions" role="img"
++        [style.background-color]="intensityColor"
++        [attr.aria-label]="counts.perMinute + ' linear actions per active minute'"
++        [title]="counts.linear + ' linear actions in ' + counts.activeMs / 1000 + ' active seconds'">
++        {{ counts.perMinute | number }}/min
++      </span>
++    }
+     @if (hasWatched()) {
+       <div class="media-thumb-badge media-thumb-badge--watched" title="Watched">
+         <svg [style.width]="headerButtonIconDimension()" [style.height]="headerButtonIconDimension()">
+@@ -81,4 +89,4 @@
+ 
+ <ng-template #myLazyLoad let-item="item">
+   <img [ngSrc]="getThumbPath(item)" fill [alt]="item.name" class="media-thumb-nail lazy" />
+-</ng-template> -->
+\ No newline at end of file
++</ng-template> -->
+diff --git a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.ts b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.ts
+index acc34c4..b1c65a6 100644
+--- a/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.ts
++++ b/src/wwwsrc/src/app/components/media-list-item/media-list-item.component.ts
+@@ -1,7 +1,8 @@
+ import { Component, AfterViewChecked, ElementRef, EventEmitter, input, Input, OnChanges, OnInit, Output, ChangeDetectionStrategy, QueryList, ViewChild, ViewChildren } from '@angular/core';
+ import { SimpleChanges } from '@angular/core';
+ import { FormsModule } from '@angular/forms';
+-import { MediaItem, ScriptInfo } from '../../models/interfaces';
++import { MediaActionCounts, MediaItem, ScriptInfo } from '../../models/interfaces';
++import { DecimalPipe } from '@angular/common';
+ import { ScriptContainerType, ScriptType, ThumbObjectFit } from '../../models/enums';
+ import { VideoService } from '../../services/video.service';
+ import { ClickStopPropagation } from '../../directives/stop-propegation';
+@@ -11,13 +12,14 @@ import { GenericOverlayService } from '../../services/overlay.service';
+ import { LocalSettingsService } from '../../services/local-settings.service';
+ import { SettingsService } from '../../services/settings.service';
+ import { MediaListService } from '../../services/media-list-service';
++import { MediaService } from '../../services/media.service';
+ import { MediaItemPropertiesComponent } from '../media-item-properties/media-item-properties.component';
+ import { getMediaThumbPath } from '../../utils/utils';
+ import { Subscription } from 'rxjs';
+ 
+ @Component({
+     selector: 'app-media-list-item',
+-    imports: [FormsModule, ClickStopPropagation, LazySrcDirective, MediaListItemContextMenuComponent],
++    imports: [DecimalPipe, FormsModule, ClickStopPropagation, LazySrcDirective, MediaListItemContextMenuComponent],
+     templateUrl: './media-list-item.component.html',
+     changeDetection: ChangeDetectionStrategy.Eager,
+     styleUrl: './media-list-item.component.css'
+@@ -48,6 +50,19 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
+   update = new EventEmitter<MediaItem>()
+ 
+   altScripts: ScriptInfo[] = [];
++  actionCounts: MediaActionCounts | null = null;
++  intensityColor = '';
++
++  private intensityShade(rate: number): string {
++    // Continuous transitions from blue through teal, green, gold, orange, red and purple.
++    const stops = [[32, 90, 163], [0, 112, 121], [38, 121, 62], [143, 102, 0],
++                   [182, 71, 0], [190, 28, 54], [155, 22, 111], [108, 42, 159]];
++    const step = Math.min(rate / 40, stops.length - 1);
++    const index = Math.min(Math.floor(step), stops.length - 2);
++    const rgb = stops[index].map((start, i) => Math.round(start + (stops[index + 1][i] - start) * (step - index)));
++    return 'rgb(' + rgb.join(',') + ')';
++  }
++  private actionCountsSubscription?: Subscription;
+   // All tags for the current item, and how many are hidden behind the "+<n>"
+   // overflow badge (see computeVisibleTags()).
+   tags: string[] = [];
+@@ -170,6 +185,7 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
+     private overlayService: GenericOverlayService,
+     private localSettingsService: LocalSettingsService,
+     private mediaListService: MediaListService,
++    private mediaService: MediaService,
+     private settingsService: SettingsService
+   ) {
+     this.subscriptions.add(
+@@ -196,6 +212,14 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
+   // item is updated in place) so re-derive item state whenever the input changes
+   ngOnChanges(changes: SimpleChanges): void {
+     if (changes['item'] && this.item) {
++      this.actionCountsSubscription?.unsubscribe();
++      this.actionCounts = null;
++      if (this.item.hasActionCounts) {
++        this.actionCountsSubscription = this.mediaService.getActionCounts(this.item).subscribe(counts => {
++          this.actionCounts = counts;
++          this.intensityColor = counts && counts.activeMs >= 30000 ? this.intensityShade(counts.perMinute) : '#414755';
++        });
++      }
+       this.altScripts = [];
+       this.filterAltScripts(this.item);
+       this.tags = this.item.metaData?.tags ? [...this.item.metaData.tags] : [];
+@@ -301,6 +325,7 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
+ 
+ 
+   ngOnDestroy(): void {
++    this.actionCountsSubscription?.unsubscribe();
+     if (this.longPressTimer !== null) {
+       clearTimeout(this.longPressTimer);
+       this.longPressTimer = null;
+@@ -525,4 +550,4 @@ export class MediaListItemComponent implements OnInit, OnChanges, AfterViewCheck
+         this.altScripts.push(x);
+     });
+   }
+-}
+\ No newline at end of file
++}
+diff --git a/src/wwwsrc/src/app/components/media-list/media-list.component.css b/src/wwwsrc/src/app/components/media-list/media-list.component.css
+index 8ab9f2c..6335bbf 100644
+--- a/src/wwwsrc/src/app/components/media-list/media-list.component.css
++++ b/src/wwwsrc/src/app/components/media-list/media-list.component.css
+@@ -115,6 +115,69 @@
+     justify-content: center;
+ }
+ 
++
++.library-navigation {
++    padding: 8px;
++    font-size: 1.125rem;
++    color: #f5f7ff;
++    max-height: 42%;
++    overflow: auto;
++    flex-shrink: 0;
++}
++.library-navigation.folders-only { flex: 1; max-height: none; }
++.library-breadcrumbs {
++    display: flex;
++    align-items: center;
++    flex-wrap: wrap;
++    gap: 8px;
++}
++.library-navigation button {
++    min-height: 52px;
++    min-width: 52px;
++    max-width: 100%;
++    padding: 8px 16px;
++    border: 2px solid #485263;
++    border-radius: 12px;
++    color: inherit;
++    background: #222936;
++    font: inherit;
++    font-weight: 600;
++    cursor: pointer;
++    overflow-wrap: anywhere;
++}
++.library-navigation button[aria-pressed="true"] {
++    background: #254869;
++    border-color: #75bcff;
++}
++.library-navigation button:is(:hover, :focus-visible) {
++    background: #385676;
++    border-color: white;
++}
++.folder-current { font-weight: bold; overflow-wrap: anywhere; }
++.library-folders {
++    display: grid;
++    grid-template-columns: repeat(auto-fill, minmax(min(100%, 290px), 1fr));
++    gap: 10px;
++    margin: 10px 0 0;
++    padding: 0;
++    list-style: none;
++}
++.library-folders button {
++    width: 100%;
++    height: 100%;
++    display: flex;
++    align-items: center;
++    gap: 12px;
++    text-align: left;
++    padding: 8px;
++}
++.library-folders img {
++    width: 32%;
++    aspect-ratio: 16/9;
++    object-fit: cover;
++    border-radius: 7px;
++}
++.library-folders small { margin-left: auto; padding: 6px; color: #b7dcff; }
+ /* Full screen overlay: the media list view is re-parented into the video
+    container (the full screen element) and slides up as a full-width bottom
+    sheet that covers the entire video (including the controls) while open.
+@@ -164,4 +227,4 @@
+ 
+ .media-list-status-text {  
+   font-size: 1.3em;
+-}
+\ No newline at end of file
++}
+diff --git a/src/wwwsrc/src/app/components/media-list/media-list.component.html b/src/wwwsrc/src/app/components/media-list/media-list.component.html
+index db48c26..7a34350 100644
+--- a/src/wwwsrc/src/app/components/media-list/media-list.component.html
++++ b/src/wwwsrc/src/app/components/media-list/media-list.component.html
+@@ -8,7 +8,44 @@
+        item, so it pushes the list down by its own height). Empty (zero height)
+        when the suggestions are in their normal grid position. -->
+   <div #suggestionsHost class="suggestions-host"></div>
+-  @if (noMedia()) {
++  @if (mediaListService.folderPath) {
++    <nav class="library-navigation" [class.folders-only]="noMedia()" aria-label="Media library">
++      <div class="library-breadcrumbs">
++        @if (mediaListService.folderPath; as path) {
++          @if (path.length && mediaListService.childFolders.length) {
++            <button type="button" [attr.aria-pressed]="mediaListService.includeSubfolders"
++              (click)="mediaListService.includeSubfolders = !mediaListService.includeSubfolders; selectFolder(path)">
++              {{ mediaListService.includeSubfolders ? '✓ Include subfolders' : 'Direct files only' }}
++            </button>
++          }
++          @for (folder of path; track $index; let last = $last) {
++            <span aria-hidden="true">/</span>
++            @if (last) {
++              <span class="folder-current" aria-current="location">{{ folder.label || folder.name }}</span>
++            } @else {
++              <button type="button" (click)="selectFolder(path.slice(0, $index + 1))">{{ folder.label || folder.name }}</button>
++            }
++          }
++        }
++      </div>
++      @if (mediaListService.folderPath; as path) {
++        @if (mediaListService.childFolders.length) {
++          <ul class="library-folders">
++            @for (folder of mediaListService.childFolders; track folder.key) {
++              <li><button type="button" (click)="selectFolder([...path, folder])">
++                @if (folder.cover; as cover) {
++                  <img loading="lazy" [src]="folderThumb(cover, cover.animatedThumb)" alt="">
++                }
++                <span>{{ folder.label || folder.name }}</span>
++                <small aria-hidden="true">{{ folder.count }}</small>
++              </button></li>
++            }
++          </ul>
++        }
++      }
++    </nav>
++  }
++  @if (!mediaLoading && noMedia() && !mediaListService.childFolders.length) {
+     <div id="noMedia" class="media-list-status"><span class="media-list-status-text">No media found</span></div>
+   }
+   @if (mediaLoading) {
+@@ -17,7 +54,6 @@
+       <div style="padding-top: 10px;">{{mediaLoadingStatus}}</div>
+     </div>
+   }
+-  @if (!noMedia()) {
+     <cdk-virtual-scroll-viewport #mediaListContainer class="media-list" [itemSize]="rowHeight" [minBufferPx]="rowHeight * 4" [maxBufferPx]="rowHeight * 8">
+       <div *cdkVirtualFor="let row of rows; trackBy: trackRow" class="media-row">
+           @for (item of row; track item.id) {
+@@ -38,5 +74,4 @@
+           }
+         </div>
+     </cdk-virtual-scroll-viewport>
+-}
+-</div>
+\ No newline at end of file
++</div>
+diff --git a/src/wwwsrc/src/app/components/media-list/media-list.component.ts b/src/wwwsrc/src/app/components/media-list/media-list.component.ts
+index af5f84a..191ee30 100644
+--- a/src/wwwsrc/src/app/components/media-list/media-list.component.ts
++++ b/src/wwwsrc/src/app/components/media-list/media-list.component.ts
+@@ -12,6 +12,8 @@ import { MediaService } from '../../services/media.service';
+ import { MediaListOverlayService } from '../../services/media-list-overlay.service';
+ import { SuggestionsOverlayService } from '../../services/suggestions-overlay.service';
+ import { Roles } from '../../models/enums';
++import { getMediaThumbPath } from '../../utils/utils';
++import { MediaFolderCrumb } from '../../utils/media-folders';
+ 
+ @Component({
+     selector: 'app-media-list',
+@@ -105,7 +107,7 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+     private localSettingsService: LocalSettingsService,
+     private messageHandlerService: MessageHandlerService,
+     private videoService: VideoService,
+-    private mediaListService: MediaListService,
++    protected mediaListService: MediaListService,
+     private mediaListOverlayService: MediaListOverlayService,
+     private suggestionsOverlayService: SuggestionsOverlayService,
+     private elementRef: ElementRef<HTMLElement>
+@@ -166,6 +168,7 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+         this.pendingRender = true;
+       }
+     });
++    this.mediaListService.folderChanged$.subscribe(() => this.mediaListContainer?.scrollToIndex(0));
+     this.mediaListService.scrollToItem$.subscribe(item => {
+       this.scrollToItem(item);
+     });
+@@ -248,15 +251,9 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+     return row && row.length ? `${row[0].id}:${this.columns}` : index;
+   };
+ 
+-  // The item id sequence the current rows were chunked from. buildRows() skips
+-  // re-chunking only when both the column count and this sequence are unchanged.
+-  // Comparing ids (not object references) keeps the in-place item swap in
+-  // updateItem() from forcing a full re-diff, while a re-sorted or re-filtered
+-  // list (same length, new order) still rebuilds.
+-  private rowsBuiltForIds: string[] = [];
+-
+   private buildRows() {
+     const containerWidth = this.mediaListContainer?.elementRef.nativeElement.clientWidth || window.innerWidth;
++    this.setDimensions();
+     const itemWidth = this.widthInt + 10; // .media-item margin 5px each side
+     const columns = Math.max(1, Math.floor(containerWidth / itemWidth));
+     // The rows depend only on the column count and the list order, so if
+@@ -273,18 +270,17 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+       rows.push(this.mediaList.slice(i, i + columns));
+     }
+     this.rows = rows;
+-    this.rowsBuiltForIds = this.mediaList.map(m => m.id);
+   }
+ 
+   // True when mediaList holds the same items in the same order as the list the
+   // rows were last chunked from.
+   private listOrderUnchanged(): boolean {
+     const list = this.mediaList;
+-    if (list.length !== this.rowsBuiltForIds.length) {
++    if (Math.ceil(list.length / this.columns) !== this.rows.length) {
+       return false;
+     }
+     for (let i = 0; i < list.length; i++) {
+-      if (list[i].id !== this.rowsBuiltForIds[i]) {
++      if (list[i] !== this.rows[Math.floor(i / this.columns)][i % this.columns]) {
+         return false;
+       }
+     }
+@@ -341,6 +337,12 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+     return this.mediaList?.length == 0;
+   }
+ 
++  readonly folderThumb = getMediaThumbPath;
++
++  selectFolder(path?: MediaFolderCrumb[]): void {
++    this.mediaListService.selectFolder(path);
++  }
++
+   onItemClick(item: MediaItem) {
+     this.videoService.playVideo(item);
+     // Selecting a video closes the full screen media sheet so the new video is
+@@ -356,7 +358,8 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+   }
+ 
+   getThumbSize(): number {
+-    return this.mediaListService.thumbSize;
++    const available = this.mediaListContainer?.elementRef.nativeElement.clientWidth || window.innerWidth;
++    return Math.min(this.mediaListService.thumbSize, Math.max(50, (available - 12) / (0.78 * 16 / 9)));
+   }
+ 
+   updateMetadata(item: MediaItem) {
+@@ -379,12 +382,13 @@ export class MediaListComponent implements OnInit, AfterViewInit, AfterViewCheck
+ 
+   private updateItem(item: MediaItem)
+   {
++    this.mediaListService.updateMediaItem(item);
++    if (this.videoService.isItemPlaying(item)) {
++      this.videoService.playingMediaItem = item;
++    }
+     var index = this.mediaList.findIndex(x => x.id == item.id);
+     if(index > -1) {
+-      this.mediaListService.updateMediaItem(item);
+-      if(this.videoService.isItemPlaying(item)) {
+-        this.videoService.playingMediaItem = item;
+-      }
++      this.mediaList[index] = item;
+       // Swap the item in place in its row. Rebuilding all rows here would
+       // re-chunk the entire list and force the virtual scroller to re-diff
+       // every row on each update message - the inner @for (track item.id)
+diff --git a/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.css b/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.css
+index 9588e90..4737da9 100644
+--- a/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.css
++++ b/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.css
+@@ -192,48 +192,43 @@
+     white-space: nowrap;
+ }
+ 
+-/* Compact the toolbar on small / mobile screens. The right group unwraps:
+-   its icon buttons join the logo row (pushed to the right edge) and the
+-   search box drops to its own full-width row. */
+-@media (max-width: 640px) {
+-    .media-toolbar {
+-        padding: 6px 8px;
+-        gap: 4px;
+-        flex-wrap: wrap;
+-    }
+-
+-    .toolbar-left {
+-        gap: 4px;
+-    }
+-
+-    .toolbar-brand {
+-        height: 22px;
+-    }
+-
+-    /* Dissolve the wrapper so its children become direct flex items of the
+-       toolbar row - this is what lets the search box span the full width. */
+-    .toolbar-right {
+-        display: contents;
+-    }
+-
+-    /* .toolbar-right's margin-left: auto disappears with display: contents,
+-       so the first (always-present) button pushes the icon row to the right. */
+-    .toolbar-right > button:first-child {
+-        margin-left: auto;
+-    }
+-
+-    .toolbar-search {
+-        flex: 1 1 100%;
+-        max-width: none;
+-        padding-left: 10px;
+-    }
+-
+-    .toolbar-search-input {
+-        font-size: var(--font-size-small);
+-    }
++.media-toolbar { padding: 4px 8px; gap: 6px; }
++.toolbar-left, .toolbar-center, .toolbar-right { flex: 0 0 auto; gap: 5px; }
++.toolbar-right { flex: 1 1 auto; }
++.toolbar-search { max-width: 360px; }
++.nav-tool {
++    background: #283140;
++    color: white;
++    font: 600 16px Arial;
++    border: 1px solid #495669;
++    border-radius: 10px;
++    min-width: 44px;
++    min-height: 44px;
++    padding: 0 12px;
++    cursor: pointer;
++}
++.nav-tool[aria-pressed="true"], .nav-tool[aria-expanded="true"] { background: #224d73; border-color: #77c8ff; }
++.nav-tool:is(:hover, :focus-visible) { background: #386288; outline: 1px solid white; }
++.more-tools { display: none; }
++@media (max-width: 1060px) {
++    .media-toolbar { flex-wrap: wrap; }
++    .more-tools { display: block; margin-left: auto; }
++    .media-toolbar:not(.tools-open) :is(.toolbar-center,.toolbar-right) { display: none; }
++    .toolbar-center { flex: 1 1 100%; flex-wrap: wrap; }
++    .toolbar-right { justify-content: center; }
++}
++@media (max-width: 420px) {
++    .media-toolbar { gap: 3px; padding: 4px; }
++    .nav-tool { padding: 0 8px; font-size: 15px; }
+ }
+ 
+ /* Close button for the full screen media sheet (the toolbar's header). */
+ .close-sheet-button {
+     flex-shrink: 0;
+-}
+\ No newline at end of file
++}
++
++.cycle-star { display: flex; align-items: center; gap: 6px; }
++.cycle-star span:first-child { color: #ffcd55; font-size: 21px; }
++.star-name { max-width: 9ch; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
++@media (max-width: 1220px) { .star-name { display: none; } }
++@media (max-width: 370px) { .toolbar-left { gap: 2px; } .nav-tool { padding: 0 5px; } }
+diff --git a/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.html b/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.html
+index ce9d6fc..33f97dc 100644
+--- a/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.html
++++ b/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.html
+@@ -1,4 +1,4 @@
+-<div class="media-toolbar"
++<div class="media-toolbar" [class.tools-open]="toolsOpen"
+      (mousedown)="onSheetDragStart($event)"
+      (mousemove)="onSheetDragMove($event)"
+      (mouseup)="onSheetDragEnd()"
+@@ -7,9 +7,27 @@
+      (touchend)="onSheetDragEnd()">
+   <div class="toolbar-left">
+     <app-menu (tcodeClick)="toggleTcodeDrawer()" (profilesClick)="toggleProfilesDrawer()"></app-menu>
+-    <img class="toolbar-brand" src="://images/icons/XTP-icon.png" alt="XTP" />
++    @if (mediaListService.foldersAvailable) {
++      <button class="nav-tool" [attr.aria-pressed]="!mediaListService.folderPath" (click)="mediaListService.selectFolder()">All media</button>
++      <button class="nav-tool" [attr.aria-pressed]="!!mediaListService.folderPath" (click)="mediaListService.selectFolder([])">Folders</button>
++    }
++    @if (stars.favorites().length) {
++      <button class="nav-tool cycle-star" aria-label="Next favorite motion profile"
++        [title]="'Next favorite · Current: ' + stars.selected()" (click)="stars.cycle()">
++        <span aria-hidden="true">★</span><span class="star-name">{{ stars.selected() }}</span>
++      </button>
++    }
+   </div>
++  <button class="nav-tool more-tools" aria-label="More tools" [attr.aria-expanded]="toolsOpen" (click)="toolsOpen = !toolsOpen">•••</button>
++    @if (isFullScreen) {
++      <button class="close-sheet-button icon-button icon-button--dark" title="Close media list" (click)="closeSheet()">
++        <svg class="buttonImage"><use href="#x"></use></svg>
++      </button>
++    }
+   <div class="toolbar-center">
++    <ng-content></ng-content>
++    <button class="nav-tool" aria-label="Smaller thumbnails" (click)="resizeTiles(-50)">−</button>
++    <button class="nav-tool" aria-label="Larger thumbnails" (click)="resizeTiles(50)">+</button>
+     <button title="Thumbnail size" class="thumb-size-button icon-button icon-button--dark" [class.button-down]="!thumbSizeInputHidden" (click)="toggleThumbSizeDrawer()">
+       <svg class="buttonImage"><use href="#grid"></use></svg>
+     </button>
+@@ -19,19 +37,14 @@
+     <button title="Sort media" class="sort-media-button icon-button icon-button--dark" [class.button-down]="!sortInputHidden" (click)="toggleSortDrawer()">
+       <svg class="buttonImage"><use href="#sort"></use></svg>
+     </button>
+-    <button title="Shuffle media play" class="shuffle-media-button icon-button icon-button--dark" [class.button-down]="randomMode" (click)="toggleShufflePlay()">
++    <button title="Smart shuffle · Play matching videos without repeats" class="shuffle-media-button icon-button icon-button--dark" [class.button-down]="randomMode" (click)="toggleShufflePlay()">
+       <svg class="buttonImage"><use href="#shuffle"></use></svg>
+     </button>
+     @if (randomMode) {
+-      <button title="Randomize media playlist" class="random-media-button icon-button icon-button--dark" (click)="randomize()">
++      <button title="Next shuffled video" class="random-media-button icon-button icon-button--dark" (click)="randomize()">
+         <svg class="buttonImage"><use href="#reload"></use></svg>
+       </button>
+     }
+-    @if (isFullScreen) {
+-      <button class="close-sheet-button icon-button icon-button--dark" title="Close media list" (click)="closeSheet()">
+-        <svg class="buttonImage"><use href="#x"></use></svg>
+-      </button>
+-    }
+   </div>
+   <div class="toolbar-right">
+     <button class="clear-filters-button icon-button icon-button--dark" title="Clear all filters" [class.disabled]="activeFilterCount == 0" (click)="clearAllFilters()">
+diff --git a/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.ts b/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.ts
+index 7ef3853..4e76771 100644
+--- a/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.ts
++++ b/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.ts
+@@ -1,3 +1,4 @@
++import { ProfileFavoritesService } from '../../services/profile-favorites.service';
+ import { Component, OnInit, OnDestroy, ChangeDetectionStrategy } from '@angular/core';
+ 
+ import { FormsModule } from '@angular/forms';
+@@ -45,6 +46,11 @@ export class MediaToolbarComponent implements OnInit, OnDestroy {
+     { value: ShowMode.ThreeD, label: '3D only' },
+     { value: ShowMode.TwoD, label: '2D and audio only' }
+   ];
++  toolsOpen = false;
++  resizeTiles(delta: number) {
++    this.onThumbSizeChange(Math.min(525, Math.max(50, this.currentThumbSize + delta)));
++  }
++
+   currentThumbSize: number = this.localSettingsService.thumbSizeDefault;
+   // 50-500px in 25px steps, same range as the old settings tab select.
+   thumbSizeOptions: number[] = Array.from({ length: 20 }, (_, i) => 50 + i * 25);
+@@ -53,11 +59,12 @@ export class MediaToolbarComponent implements OnInit, OnDestroy {
+   // private nonRandomSort: SortMode = this.localSettingsService.sortDefault;
+ 
+   constructor(
++    public readonly stars: ProfileFavoritesService,
+     private localSettingsService: LocalSettingsService,
+     private serverService: ServerService,
+     private messageHandlerService: MessageHandlerService,
+     private appState: AppStateService,
+-    private mediaListService: MediaListService,
++    public mediaListService: MediaListService,
+     private videoService: VideoService,
+     private toolbarStateService: MediaToolbarStateService
+   ) {
+diff --git a/src/wwwsrc/src/app/components/motion-profiles-drawer/motion-profiles-drawer.component.css b/src/wwwsrc/src/app/components/motion-profiles-drawer/motion-profiles-drawer.component.css
+index 1b541c9..743c6f2 100644
+--- a/src/wwwsrc/src/app/components/motion-profiles-drawer/motion-profiles-drawer.component.css
++++ b/src/wwwsrc/src/app/components/motion-profiles-drawer/motion-profiles-drawer.component.css
+@@ -41,4 +41,12 @@
+ }
+ 
+ /* The profile list panel is the global bordered .pill-scroll wrapping a
+-   wrapping .pill-grid (same layout as the other toolbar drawers). */
+\ No newline at end of file
++   wrapping .pill-grid (same layout as the other toolbar drawers). */
++
++.profile-pair { display: inline-flex; align-items: center; gap: 2px; }
++.profile-star {
++    width: 44px; height: 44px; border: 0; border-radius: 50%;
++    cursor: pointer; background: transparent; color: inherit; font-size: 24px;
++}
++.profile-star:is(:hover, :focus-visible) { background: #394659; color: white; }
++.profile-star[aria-pressed=true] { color: #ffcd55; background: #36301e; }
+diff --git a/src/wwwsrc/src/app/components/motion-profiles-drawer/motion-profiles-drawer.component.html b/src/wwwsrc/src/app/components/motion-profiles-drawer/motion-profiles-drawer.component.html
+index 25a49ba..308dc46 100644
+--- a/src/wwwsrc/src/app/components/motion-profiles-drawer/motion-profiles-drawer.component.html
++++ b/src/wwwsrc/src/app/components/motion-profiles-drawer/motion-profiles-drawer.component.html
+@@ -11,10 +11,14 @@
+   <div class="pill-scroll">
+     <div class="pill-grid">
+       @for (profile of filteredProfiles; track profile) {
+-        <button
+-          class="button--pill"
+-          [class.button--pill--active]="profile === selectedProfile"
+-          (click)="selectProfile(profile)">{{ profile }}</button>
++        <span class="profile-pair">
++          <button class="button--pill" [class.button--pill--active]="profile === selectedProfile"
++            (click)="selectProfile(profile)">{{ profile }}</button>
++          <button type="button" class="profile-star" [attr.aria-label]="'Favorite ' + profile"
++            [attr.aria-pressed]="stars.favorites().includes(profile)" (click)="stars.toggle(profile)">
++            {{ stars.favorites().includes(profile) ? '★' : '☆' }}
++          </button>
++        </span>
+       }
+     </div>
+     @if (!showList) {
+diff --git a/src/wwwsrc/src/app/components/motion-profiles-drawer/motion-profiles-drawer.component.ts b/src/wwwsrc/src/app/components/motion-profiles-drawer/motion-profiles-drawer.component.ts
+index 50d7e0c..c51a15f 100644
+--- a/src/wwwsrc/src/app/components/motion-profiles-drawer/motion-profiles-drawer.component.ts
++++ b/src/wwwsrc/src/app/components/motion-profiles-drawer/motion-profiles-drawer.component.ts
+@@ -1,3 +1,4 @@
++import { ProfileFavoritesService } from '../../services/profile-favorites.service';
+ import { Component, OnInit, Output, EventEmitter, OnDestroy, ChangeDetectionStrategy } from '@angular/core';
+ 
+ import { FormsModule } from '@angular/forms';
+@@ -49,6 +50,7 @@ export class MotionProfilesDrawerComponent implements OnInit, OnDestroy {
+   }
+ 
+   constructor(
++    public readonly stars: ProfileFavoritesService,
+     private websocketService: WebsocketService,
+     private serverService: ServerService
+   ) {}
+diff --git a/src/wwwsrc/src/app/components/motion-profiles/motion-profiles.component.css b/src/wwwsrc/src/app/components/motion-profiles/motion-profiles.component.css
+index 0c26b80..608014b 100644
+--- a/src/wwwsrc/src/app/components/motion-profiles/motion-profiles.component.css
++++ b/src/wwwsrc/src/app/components/motion-profiles/motion-profiles.component.css
+@@ -43,4 +43,12 @@
+ .button--pill {
+     display: block;
+     margin: 4px 0;
+-}
+\ No newline at end of file
++}
++
++.profile-pair { display: inline-flex; align-items: center; gap: 2px; }
++.profile-star {
++    width: 44px; height: 44px; border: 0; border-radius: 50%;
++    cursor: pointer; background: transparent; color: inherit; font-size: 24px;
++}
++.profile-star:is(:hover, :focus-visible) { background: #394659; color: white; }
++.profile-star[aria-pressed=true] { color: #ffcd55; background: #36301e; }
+diff --git a/src/wwwsrc/src/app/components/motion-profiles/motion-profiles.component.html b/src/wwwsrc/src/app/components/motion-profiles/motion-profiles.component.html
+index 89517a3..bf18169 100644
+--- a/src/wwwsrc/src/app/components/motion-profiles/motion-profiles.component.html
++++ b/src/wwwsrc/src/app/components/motion-profiles/motion-profiles.component.html
+@@ -4,10 +4,14 @@
+       <div class="list-empty">No motion profiles. Visit the settings &gt; motion tab to add some.</div>
+     }
+     @for (profile of profiles; track profile) {
+-      <button
+-        class="button--pill"
+-        [class.button--pill--active]="profile === selectedProfile"
+-        (click)="selectProfile(profile)">{{ profile }}</button>
++      <span class="profile-pair">
++          <button class="button--pill" [class.button--pill--active]="profile === selectedProfile"
++            (click)="selectProfile(profile)">{{ profile }}</button>
++          <button type="button" class="profile-star" [attr.aria-label]="'Favorite ' + profile"
++            [attr.aria-pressed]="stars.favorites().includes(profile)" (click)="stars.toggle(profile)">
++            {{ stars.favorites().includes(profile) ? '★' : '☆' }}
++          </button>
++        </span>
+     }
+   </div>
+ </div>
+\ No newline at end of file
+diff --git a/src/wwwsrc/src/app/components/motion-profiles/motion-profiles.component.ts b/src/wwwsrc/src/app/components/motion-profiles/motion-profiles.component.ts
+index afb7723..2dd18f9 100644
+--- a/src/wwwsrc/src/app/components/motion-profiles/motion-profiles.component.ts
++++ b/src/wwwsrc/src/app/components/motion-profiles/motion-profiles.component.ts
+@@ -1,3 +1,4 @@
++import { ProfileFavoritesService } from '../../services/profile-favorites.service';
+ import { Component, Input, OnInit, OnDestroy, ChangeDetectionStrategy } from '@angular/core';
+ import { CommonModule } from '@angular/common';
+ import { Subscription } from 'rxjs';
+@@ -26,6 +27,7 @@ export class MotionProfilesComponent implements OnInit, OnDestroy {
+     private subscription: Subscription | undefined;
+ 
+     constructor(
++    public readonly stars: ProfileFavoritesService,
+         private serverService: ServerService,
+         private websocketService: WebsocketService
+     ) {}
+diff --git a/src/wwwsrc/src/app/middleware/api-injector.ts b/src/wwwsrc/src/app/middleware/api-injector.ts
+index 133b7e4..5751066 100644
+--- a/src/wwwsrc/src/app/middleware/api-injector.ts
++++ b/src/wwwsrc/src/app/middleware/api-injector.ts
+@@ -31,6 +31,7 @@ function convertDates(
+             convertDates(object[i], object, i);
+     } else if (typeof object === 'object') {
+             for (const key of Object.keys(object as Record<string, unknown>)) {
++                if (key === 'libraryFolder') continue; // Filesystem names may look like timestamps.
+             convertDates(
+                 (object as Record<string, unknown>)[key],
+                 object as Record<string, unknown>,
+diff --git a/src/wwwsrc/src/app/models/interfaces.ts b/src/wwwsrc/src/app/models/interfaces.ts
+index b8caa6e..d0ec05d 100644
+--- a/src/wwwsrc/src/app/models/interfaces.ts
++++ b/src/wwwsrc/src/app/models/interfaces.ts
+@@ -21,6 +21,8 @@ export interface MediaItem {
+     displayName: string;
+     path: string;
+     relativePath: string;
++    libraryFolder?: { rootId: string; rootName: string; folders: string[] };
++    hasActionCounts?: boolean;
+     subtitle: string;
+     subtitleRelative: string;
+     script: string;
+@@ -48,6 +50,12 @@ export interface MediaItem {
+     metaData: MediaItemMetaData;
+ }
+ 
++export interface MediaActionCounts {
++    linear: number;
++    perMinute: number;
++    activeMs: number;
++}
++
+ // When adding dates, make sure to add it to utils.ts convertMediaItemDates
+ // As well for websocket transmition 
+ export interface MediaItemMetaData {
+@@ -336,4 +344,4 @@ export interface XTPWebMediaState {
+     currentTime: number;
+     duration: number;
+     playbackSpeed: number;
+-}
+\ No newline at end of file
++}
+diff --git a/src/wwwsrc/src/app/services/local-settings.service.ts b/src/wwwsrc/src/app/services/local-settings.service.ts
+index 0831084..9fed24b 100644
+--- a/src/wwwsrc/src/app/services/local-settings.service.ts
++++ b/src/wwwsrc/src/app/services/local-settings.service.ts
+@@ -22,7 +22,7 @@ export class LocalSettingsService {
+     private showSubject = new BehaviorSubject<ShowMode>(this.showDefault);
+     show$: Observable<ShowMode> = this.showSubject.asObservable();
+ 
+-    readonly thumbSizeDefault = 200;
++    readonly thumbSizeDefault = 300;
+     private thumbSizeKey = "thumbSize";
+     private thumbSizeSubject = new BehaviorSubject<number>(this.thumbSizeDefault);
+     thumbSize$: Observable<number> = this.thumbSizeSubject.asObservable();
+diff --git a/src/wwwsrc/src/app/services/media-list-service.ts b/src/wwwsrc/src/app/services/media-list-service.ts
+index 82342cf..5aaaae5 100644
+--- a/src/wwwsrc/src/app/services/media-list-service.ts
++++ b/src/wwwsrc/src/app/services/media-list-service.ts
+@@ -1,3 +1,4 @@
++import { SmartShuffle } from '../utils/smart-shuffle';
+ import { Injectable } from "@angular/core";
+ import { AppStateService } from "./app-state.service";
+ import { MediaItem, MediaItemMetaData } from "../models/interfaces";
+@@ -8,6 +9,7 @@ import { LocalSettingsService } from "./local-settings.service";
+ import { MediaType, ShowMode, SortMode, ThumbState } from "../models/enums";
+ import { HttpClient } from "@angular/common/http";
+ import { convertMediaItemDates } from "../utils/utils";
++import { browseMediaFolders, MediaFolderCrumb } from '../utils/media-folders';
+ 
+ @Injectable({
+   providedIn: 'root'
+@@ -48,6 +50,9 @@ export class MediaListService {
+             this.thumbSize = v;
+             // this.applyFilterAndSort();
+         });
++        this.videoService.playingMediaItem$.subscribe(item => {
++            if (item) this.smartShuffle.remember(item.id);
++        });
+         this.appState.shufflePlayMode$.subscribe(v => {
+             this.shufflePlayMode = v;
+             if(v) {
+@@ -57,6 +62,9 @@ export class MediaListService {
+     }
+ 
+     setMediaList(list: MediaItem[]): void {
++        this.foldersAvailable = list.some(item => !!item.libraryFolder);
++        if (!this.foldersAvailable)
++            this.folderPath = undefined;
+         this.mediaListSubject.next(list);
+         this.applyFilterAndSort();
+     }
+@@ -95,9 +103,34 @@ export class MediaListService {
+     sortBy: SortMode = this.localSettingsService.sortDefault;
+     show: ShowMode = this.localSettingsService.showDefault;
+     thumbSize: number = this.localSettingsService.thumbSizeDefault;
++    foldersAvailable = false;
++    includeSubfolders = true;
++    folderPath?: MediaFolderCrumb[];
++    childFolders: MediaFolderCrumb[] = [];
++    private filteredList: MediaItem[] = [];
++
++    readonly folderChanged$ = new Subject<void>();
++
++    selectFolder(path?: MediaFolderCrumb[]): void {
++        this.folderChanged$.next();
++        this.folderPath = path;
++        this.displayFilteredList();
++    }
++
++    private displayFilteredList(): void {
++        if (!this.folderPath) {
++            this.childFolders = [];
++            this.mediaListDisplayedSubject.next(this.filteredList);
++            return;
++        }
++        const view = browseMediaFolders(this.filteredList, this.folderPath, this.includeSubfolders);
++        this.childFolders = view.folders;
++        this.mediaListDisplayedSubject.next(view.items);
++    }
+ 
+     private selectedTags: string[] = [];
+     private shufflePlayMode: boolean = false;
++    private readonly smartShuffle = new SmartShuffle();
+ 
+     // Media list
+     private mediaListSubject = new BehaviorSubject<MediaItem[] | undefined>([]);
+@@ -216,8 +249,7 @@ export class MediaListService {
+     private getNextShuffleMediaItem(): MediaItem | null {
+         const list = this.mediaListDisplayed;
+         if (!list || list.length === 0) return null;
+-        const randomIndex = Math.floor(Math.random() * list.length);
+-        return list[randomIndex];
++        return this.smartShuffle.next(list, this.videoService.playingMediaItem?.id);
+     }
+ 
+     private applyFilterAndSort(): void {
+@@ -312,7 +344,8 @@ export class MediaListService {
+ 
+         // Cancelable: abort emission if a newer call started
+         if (this.filterAndSortGeneration !== gen) return;
+-        this.mediaListDisplayedSubject.next(list);
++        this.filteredList = list;
++        this.displayFilteredList();
+     }
+ 
+     // //https://stackoverflow.com/questions/2450954/how-to-randomize-shuffle-a-javascript-array
+diff --git a/src/wwwsrc/src/app/services/media.service.ts b/src/wwwsrc/src/app/services/media.service.ts
+index aa436c3..a18a807 100644
+--- a/src/wwwsrc/src/app/services/media.service.ts
++++ b/src/wwwsrc/src/app/services/media.service.ts
+@@ -1,7 +1,7 @@
+ import { Injectable } from '@angular/core';
+-import { Observable, of } from 'rxjs';
++import { catchError, map, Observable, of, shareReplay } from 'rxjs';
+ import { HttpClient } from '@angular/common/http';
+-import { MediaItem, MediaItemMetaData } from '../models/interfaces';
++import { MediaActionCounts, MediaItem, MediaItemMetaData } from '../models/interfaces';
+ import { MediaType } from '../models/enums';
+ import { AppStateService } from './app-state.service';
+ import { WebsocketService } from './websocket.service';
+@@ -12,6 +12,8 @@ import { MediaListService } from './media-list-service';
+   providedIn: 'root'
+ })
+ export class MediaService {
++  private readonly actionCounts = new WeakMap<MediaItem, Observable<MediaActionCounts | null>>();
++
+   constructor(
+     private http: HttpClient,
+     private appState: AppStateService,
+@@ -24,6 +26,19 @@ export class MediaService {
+     return this.http.get<any>('/media');
+   }
+ 
++  getActionCounts(item: MediaItem): Observable<MediaActionCounts | null> {
++    let counts = this.actionCounts.get(item);
++    if (!counts) {
++      counts = this.http.get<MediaActionCounts>('/media-action-counts', { params: { id: item.id } }).pipe(
++        map(counts => Number.isFinite(counts.perMinute) ? counts : null),
++        catchError(() => of(null)),
++        shareReplay({ bufferSize: 1, refCount: true }),
++      );
++      this.actionCounts.set(item, counts);
++    }
++    return counts;
++  }
++
+   loadMediaList(): void {
+     this.http.get<any>('/media').subscribe({
+       next: (response) => {
+@@ -81,4 +96,4 @@ export class MediaService {
+   toggleShufflePlay(): void {
+     this.appState.setShufflePlayMode(!this.appState.shufflePlayMode);
+   }
+-}
+\ No newline at end of file
++}
+diff --git a/src/wwwsrc/src/app/services/profile-favorites.service.ts b/src/wwwsrc/src/app/services/profile-favorites.service.ts
+new file mode 100644
+index 0000000..01280c7
+--- /dev/null
++++ b/src/wwwsrc/src/app/services/profile-favorites.service.ts
+@@ -0,0 +1,38 @@
++import { computed, Injectable, signal } from '@angular/core';
++import { ServerService } from './server.service';
++import { WebsocketService } from './websocket.service';
++
++@Injectable({providedIn: 'root'})
++export class ProfileFavoritesService {
++  private readonly key = 'xtplayer.favoriteMotionProfiles';
++  private readonly saved = signal<string[]>([]);
++  private readonly available = signal<string[]>([]);
++  readonly selected = signal('');
++  readonly favorites = computed(() => this.saved().filter(name => this.available().includes(name)));
++
++  constructor(server: ServerService, private socket: WebsocketService) {
++    try {
++      const names = JSON.parse(localStorage.getItem(this.key) ?? '[]');
++      if (Array.isArray(names)) this.saved.set([...new Set<string>(names.filter(n => typeof n === 'string'))]);
++    } catch { /* Storage may be disabled in a headset browser. */ }
++    server.serverChannels$.subscribe(state => {
++      this.available.set(state?.allChannelProfileNames ?? []);
++      this.selected.set(state?.selectedChannelProfile ?? '');
++    });
++  }
++
++  toggle(name: string) {
++    this.saved.update(names => names.includes(name) ? names.filter(n => n !== name) : [...names, name]);
++    try { localStorage.setItem(this.key, JSON.stringify(this.saved())); } catch { /* Session only */ }
++  }
++
++  cycle() {
++    const names = this.favorites();
++    if (!names.length) return;
++    const next = names[(names.indexOf(this.selected()) + 1) % names.length];
++    if (next !== this.selected()) {
++      this.socket.setSelectedProfile(next);
++      this.selected.set(next);
++    }
++  }
++}
+diff --git a/src/wwwsrc/src/app/utils/media-folders.ts b/src/wwwsrc/src/app/utils/media-folders.ts
+new file mode 100644
+index 0000000..a33d24a
+--- /dev/null
++++ b/src/wwwsrc/src/app/utils/media-folders.ts
+@@ -0,0 +1,48 @@
++import type { MediaItem } from '../models/interfaces';
++
++export interface MediaFolderCrumb {
++    key: string;
++    name: string;
++    label?: string;
++    count?: number;
++    cover?: MediaItem;
++}
++
++export function browseMediaFolders(list: MediaItem[], path: MediaFolderCrumb[], recursive = true): { folders: MediaFolderCrumb[]; items: MediaItem[] } {
++    const items: MediaItem[] = [];
++    const children = new Map<string, MediaFolderCrumb>();
++    const [root, ...ancestors] = path;
++    for (const item of list) {
++        const location = item.libraryFolder;
++        if (!location) continue;
++
++        const { rootId, rootName, folders } = location;
++        if (root && (root.key !== rootId || !ancestors.every((part, index) => part.key === folders[index])))
++            continue;
++
++        const child = root ? folders[ancestors.length] : rootId;
++        if (root && (recursive || child === undefined))
++            items.push(item);
++        if (child === undefined) continue;
++        const folder = children.get(child) ?? { key: child, name: root ? child : rootName };
++        folder.count = (folder.count ?? 0) + 1;
++        if (!folder.cover?.thumbFileExists) folder.cover = item;
++        children.set(child, folder);
++    }
++
++    const folders = [...children.values()].sort((a, b) =>
++        a.name.localeCompare(b.name, undefined, { numeric: true }) || a.key.localeCompare(b.key));
++    if (!root) {
++        const totals = new Map<string, number>();
++        const occurrences = new Map<string, number>();
++        for (const folder of folders)
++            totals.set(folder.name, (totals.get(folder.name) ?? 0) + 1);
++        for (const folder of folders) {
++            if (totals.get(folder.name) === 1) continue;
++            const index = (occurrences.get(folder.name) ?? 0) + 1;
++            occurrences.set(folder.name, index);
++            folder.label = `${folder.name} (${index})`;
++        }
++    }
++    return { folders, items };
++}
+diff --git a/src/wwwsrc/src/app/utils/smart-shuffle.ts b/src/wwwsrc/src/app/utils/smart-shuffle.ts
+new file mode 100644
+index 0000000..cd56685
+--- /dev/null
++++ b/src/wwwsrc/src/app/utils/smart-shuffle.ts
+@@ -0,0 +1,29 @@
++// Pick without replacement from the current filtered folder. A small recent
++// history also avoids starting a new round with the end of the last one.
++export class SmartShuffle {
++    private played = new Set<string>();
++    private recent: string[] = [];
++
++    remember(id: string) {
++        this.played.add(id);
++        this.recent = [id, ...this.recent.filter(old => old !== id)].slice(0, 10);
++    }
++
++    next<T extends {id: string}>(items: T[], current?: string): T | null {
++        if (!items.length) return null;
++        if (current) this.remember(current);
++        const pool = items.filter(item => item.id !== current);
++        if (!pool.length) return null;
++        let choices = pool.filter(item => !this.played.has(item.id));
++        if (!choices.length) {
++            this.played.clear();
++            choices = pool;
++        }
++        const avoid = this.recent.slice(0, Math.min(10, Math.ceil(items.length / 2)));
++        const fresh = choices.filter(item => !avoid.includes(item.id));
++        if (fresh.length) choices = fresh;
++        const pick = choices[Math.floor(Math.random() * choices.length)];
++        this.remember(pick.id);
++        return pick;
++    }
++}
+diff --git a/src/wwwsrc/tests/smart-shuffle.test.mjs b/src/wwwsrc/tests/smart-shuffle.test.mjs
+new file mode 100644
+index 0000000..cb92f48
+--- /dev/null
++++ b/src/wwwsrc/tests/smart-shuffle.test.mjs
+@@ -0,0 +1,34 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { SmartShuffle } from '../src/app/utils/smart-shuffle.ts';
++import { browseMediaFolders } from '../src/app/utils/media-folders.ts';
++
++const item = (id, ...folders) => ({ id, libraryFolder: {rootId:'root', rootName:'Library', folders} });
++
++test('shuffle respects nested folder boundaries and the direct-files toggle', () => {
++    const items = [item('a','Creator'), item('b','Creator','Tier','Set'), item('c','Creator 2')];
++    const path = [{key:'root'}, {key:'Creator'}];
++    const shuffle = new SmartShuffle();
++    assert.equal(shuffle.next(browseMediaFolders(items, path, true).items, 'a').id, 'b');
++    assert.equal(shuffle.next(browseMediaFolders(items, path, false).items, 'b').id, 'a');
++    assert.equal(shuffle.next([], 'a'), null);
++    assert.equal(shuffle.next([items[0]], 'a'), null);
++});
++
++test('each round visits every item once and avoids immediate repeats', () => {
++    for (const size of [2,3,7,30]) {
++        const shuffle = new SmartShuffle();
++        const items = Array.from({length:size}, (_,i) => item(String(i)));
++        let current;
++        for (let round=0; round<10; round++) {
++            const seen = new Set();
++            for (let n=0; n<size; n++) {
++                const next = shuffle.next(items, current);
++                assert.notEqual(next.id, current);
++                seen.add(next.id);
++                current = next.id;
++            }
++            assert.equal(seen.size, size);
++        }
++    }
++});
