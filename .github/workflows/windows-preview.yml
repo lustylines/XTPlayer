@@ -1,0 +1,19 @@
+name: Windows preview
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/windows-preview.yml
+      - patches/xtengine-web-library.patch
+      - src/main.cpp
+permissions:
+  contents: read
+jobs:
+  package:
+    uses: ./.github/workflows/build.yml
+    with:
+      player-branch: ${{ github.head_ref || github.ref_name }}
+      player-sha: ${{ github.sha }}
+      engine-branch: Development
+      version: preview-${{ github.run_number }}
+      platform: windows
