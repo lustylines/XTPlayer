@@ -2,19 +2,20 @@ diff --git a/src/lib/handler/funscripthandler.cpp b/src/lib/handler/funscripthan
 index 213b046..023037b 100644
 --- a/src/lib/handler/funscripthandler.cpp
 +++ b/src/lib/handler/funscripthandler.cpp
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,8 @@
  #include "funscripthandler.h"
  
  #include <qmath.h>
-+#include <QSet>
++#include <QMap>
++#include <QJsonArray>
  #include "xmediastatehandler.h"
  #include "../tool/file-util.h"
  
-@@ -316,6 +317,30 @@ void FunscriptHandler::parseScriptInfo(ScriptInfo& script)
+@@ -316,6 +318,37 @@ void FunscriptHandler::parseScriptInfo(ScriptInfo& script)
      parseScriptInfo(json, script);
  }
  
-+QJsonObject FunscriptHandler::countLibraryActions(const QString &scriptBase)
++QJsonObject FunscriptHandler::countLibraryActions(const QString &scriptBase, bool windows)
 +{
 +    const QString path = scriptBase + ".funscript";
 +    if (!QFileInfo::exists(path))
@@ -30,12 +31,19 @@ index 213b046..023037b 100644
 +    // Average over the full script, omitting only empty five-second sections.
 +    // Count each timestamp once, just as the playback parser does.
 +    constexpr qint64 sectionMs = 5000;
-+    QSet<qint64> active;
++    QMap<qint64, int> active;
 +    for (auto it = actions.cbegin(); it != actions.cend(); ++it)
-+        active.insert(it.key() / sectionMs);
++        ++active[it.key() / sectionMs];
 +    const qint64 activeMs = active.size() * sectionMs;
 +    const auto rate = activeMs ? qRound64(actions.size() * 60000.0 / activeMs) : 0;
-+    return {{"linear", qint64(actions.size())}, {"activeMs", activeMs}, {"perMinute", rate}};
++    QJsonObject result{{"linear", qint64(actions.size())}, {"activeMs", activeMs}, {"perMinute", rate}};
++    if (windows) {
++        QJsonArray bins;
++        for (auto it = active.cbegin(); it != active.cend(); ++it)
++            bins.append(QJsonArray{it.key(), it.value()});
++        result.insert("bins", bins);
++    }
++    return result;
 +}
 +
  void FunscriptHandler::setFunscriptSettings(const Track& channelName, Funscript &funscript)
@@ -49,12 +57,11 @@ index 75565c2..4eba1be 100644
      static QJsonObject readScriptJson(QString scriptPath);
      static void parseScriptInfo(const QJsonObject& json, ScriptInfo& script);
      static void parseScriptInfo(ScriptInfo& script);
-+    static QJsonObject countLibraryActions(const QString &scriptBase);
++    static QJsonObject countLibraryActions(const QString &scriptBase, bool windows = false);
      static void jsonToFunscript(const QJsonObject& json, FunscriptMetadata& metadata);
  
  private:
-@@ -82,7 +83,7 @@ private:
-     static QJsonObject readJson(QByteArray data);
+@@ -83,6 +84,6 @@ private:
      void jsonToFunscript(QJsonObject json);
      void jsonToFunscript(const QJsonObject& json, Funscript& funscript);
 -    void jsonToFunscript(const QJsonObject& json, QHash<qint64, int>& actions);
@@ -114,7 +121,7 @@ index 666ae0b..5aa9335 100644
      object["thumbState"] = (int)item.thumbState;
      object["thumbFileLoading"] = LOADING_IMAGE;
      object["thumbFileLoadingCurrent"] = LOADING_CURRENT_IMAGE;
-@@ -1294,6 +1311,22 @@ QJsonObject HttpHandler::createMediaObject(const LibraryListItem27& item, QStrin
+@@ -1294,6 +1311,23 @@ QJsonObject HttpHandler::createMediaObject(const LibraryListItem27& item, QStrin
      return object;
  }
  
@@ -130,8 +137,9 @@ index 666ae0b..5aa9335 100644
 +        return QtFuture::makeReadyValueFuture(QHttpServerResponse(Status::NotFound));
 +
 +    const QString scriptBase = item->script.isEmpty() ? item->pathNoExtension : XFileUtil::getPathNoExtension(item->script);
-+    return QtConcurrent::run([scriptBase]() {
-+        return QHttpServerResponse(FunscriptHandler::countLibraryActions(scriptBase));
++    const bool windows = QUrlQuery(request.url()).queryItemValue("windows") == "1";
++    return QtConcurrent::run([scriptBase, windows]() {
++        return QHttpServerResponse(FunscriptHandler::countLibraryActions(scriptBase, windows));
 +    });
 +}
  
@@ -1821,13 +1829,6 @@ index b8caa6e..d0ec05d 100644
  // When adding dates, make sure to add it to utils.ts convertMediaItemDates
  // As well for websocket transmition 
  export interface MediaItemMetaData {
-@@ -336,4 +344,4 @@ export interface XTPWebMediaState {
-     currentTime: number;
-     duration: number;
-     playbackSpeed: number;
--}
-\ No newline at end of file
-+}
 diff --git a/src/wwwsrc/src/app/services/local-settings.service.ts b/src/wwwsrc/src/app/services/local-settings.service.ts
 index 0831084..9fed24b 100644
 --- a/src/wwwsrc/src/app/services/local-settings.service.ts
@@ -2155,4 +2156,394 @@ index 0000000..cb92f48
 +            assert.equal(seen.size, size);
 +        }
 +    }
++});
+diff --git a/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.html b/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.html
+index 33f97dc..84c54fa 100644
+--- a/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.html
++++ b/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.html
+@@ -6,6 +6,7 @@
+      (touchmove)="onSheetDragMove($event)"
+      (touchend)="onSheetDragEnd()">
+   <div class="toolbar-left">
++    <app-smart-session></app-smart-session>
+     <app-menu (tcodeClick)="toggleTcodeDrawer()" (profilesClick)="toggleProfilesDrawer()"></app-menu>
+     @if (mediaListService.foldersAvailable) {
+       <button class="nav-tool" [attr.aria-pressed]="!mediaListService.folderPath" (click)="mediaListService.selectFolder()">All media</button>
+diff --git a/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.ts b/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.ts
+index 4e76771..8376c50 100644
+--- a/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.ts
++++ b/src/wwwsrc/src/app/components/media-toolbar/media-toolbar.component.ts
+@@ -1,3 +1,4 @@
++import { SmartSessionComponent } from '../smart-session';
+ import { ProfileFavoritesService } from '../../services/profile-favorites.service';
+ import { Component, OnInit, OnDestroy, ChangeDetectionStrategy } from '@angular/core';
+ 
+@@ -18,7 +19,7 @@ import { MediaToolbarStateService, MediaToolbarState } from '../../services/medi
+ 
+ @Component({
+     selector: 'app-media-toolbar',
+-    imports: [FormsModule, TCodeCommandsComponent, MotionProfilesDrawerComponent, AppMenuComponent],
++    imports: [SmartSessionComponent, FormsModule, TCodeCommandsComponent, MotionProfilesDrawerComponent, AppMenuComponent],
+     templateUrl: './media-toolbar.component.html',
+     changeDetection: ChangeDetectionStrategy.Eager,
+     styleUrl: './media-toolbar.component.css'
+diff --git a/src/wwwsrc/src/app/components/smart-session.ts b/src/wwwsrc/src/app/components/smart-session.ts
+new file mode 100644
+index 0000000..59a8baf
+--- /dev/null
++++ b/src/wwwsrc/src/app/components/smart-session.ts
+@@ -0,0 +1,188 @@
++import { Component, Injectable, inject, signal } from '@angular/core';
++import { FormsModule } from '@angular/forms';
++import { HttpClient } from '@angular/common/http';
++import { Subscription, catchError, from, map, mergeMap, of, timeout } from 'rxjs';
++import { MediaType } from '../models/enums';
++import { MediaItem } from '../models/interfaces';
++import { MediaListService } from '../services/media-list-service';
++import { VideoService } from '../services/video.service';
++import { Candidate, Clip, plan } from '../utils/session-plan';
++
++@Injectable({providedIn: 'root'})
++export class SessionPlayer {
++  private video = inject(VideoService);
++  private queue: Clip[] = [];
++  private items = new Map<string, MediaItem>();
++  private seekingStart = false;
++  readonly index = signal(-1);
++
++  constructor() {
++    this.video.playingMediaItem$.subscribe(item => {
++      if (this.index() >= 0 && item?.id !== this.queue[this.index()]?.id)
++        this.reset();
++    });
++  }
++
++  start(queue: Clip[], items: Map<string, MediaItem>) {
++    if (!queue.length || this.video.isExternalOutput) return;
++    this.reset();
++    this.queue = queue;
++    this.items = items;
++    this.next();
++  }
++
++  next() {
++    const i = this.index() + 1;
++    const clip = this.queue[i];
++    const item = clip && this.items.get(clip.id);
++    if (!item || this.video.isExternalOutput) return this.stop();
++    this.index.set(i);
++    this.seekingStart = true;
++    this.video.playVideo(item, true);
++  }
++
++  tick(position: number): boolean {
++    const clip = this.queue[this.index()];
++    const node = this.video.video;
++    if (!clip || !node || node.readyState < 1 || node.seeking) return false;
++    if (this.seekingStart) {
++      const duration = this.video.effectiveDuration;
++      if (!(duration > 0)) return false;
++      this.seekingStart = false;
++      if (clip.start >= duration) this.next();
++      else if (clip.start) this.video.onSeek(clip.start);
++      return true;
++    }
++    if (position >= clip.start + clip.seconds) {
++      this.next();
++      return true;
++    }
++    return false;
++  }
++
++  private reset() {
++    this.index.set(-1);
++    this.queue = [];
++    this.items = new Map();
++    this.seekingStart = false;
++  }
++
++  stop() {
++    this.reset();
++    this.video.stopVideo();
++  }
++}
++
++@Component({
++  selector: 'app-smart-session',
++  standalone: true,
++  imports: [FormsModule],
++  styles: [`
++    button { cursor:pointer; padding:.45rem .7rem; border:0; border-radius:.6rem;
++      background:#32435b; color:white; white-space:nowrap }
++    button:disabled { opacity:.5 }
++    dialog { background:#151c28; color:#f1f5ff; border:1px solid #485369;
++      border-radius:1rem; width:min(26rem,85vw); max-height:80dvh; padding:1.25rem }
++    dialog::backdrop { background:#0009 }
++    label { display:flex; justify-content:space-between; margin:.6rem 0 }
++    input { width:5rem; padding:.3rem }
++    ol { max-height:25vh; overflow:auto; overflow-wrap:anywhere }
++    li { margin-bottom:.4rem }
++    .primary { background:#86edd0; color:#12241f; font-weight:bold }
++    .close { float:right }
++  `],
++  template: `
++    <button (click)="panel.showModal()" title="Plan clips from the current view">
++      Smart Session @if (player.index() >= 0) { · {{player.index()+1}}/{{clips.length}} }
++    </button>
++    <dialog #panel (mousedown)="$event.stopPropagation()" (touchstart)="$event.stopPropagation()">
++      <button class="close" (click)="panel.close()">Close</button>
++      <h2>Smart Session</h2>
++      @if (player.index() >= 0) {
++        <p>Playing clip {{player.index()+1}} of {{clips.length}}</p>
++        <button (click)="player.next()">Next clip</button>
++        <button (click)="player.stop()">End session</button>
++      } @else if (video.isExternalOutput) {
++        <p>Switch to browser playback to start a session.</p>
++      } @else {
++        <p>Use scripted videos in this view. Intensity ranks sections by actions per minute.</p>
++        <fieldset [disabled]="busy" (input)="clear()">
++          <label>Minutes <input type="number" min="1" max="240" [(ngModel)]="minutes"></label>
++          <label>Max seconds per clip <input type="number" min="15" max="900" step="5" [(ngModel)]="length"></label>
++          <label>Start intensity (%) <input type="number" min="0" max="100" [(ngModel)]="low"></label>
++          <label>End intensity (%) <input type="number" min="0" max="100" [(ngModel)]="high"></label>
++        </fieldset>
++        <p aria-live="polite">{{status()}}</p>
++        @if (busy) {
++          <button (click)="cancel()">Cancel scan</button>
++        } @else {
++          <button (click)="generate()">Preview</button>
++          @if (clips.length) {
++            <button class="primary" (click)="player.start(clips, items); panel.close()">Start session</button>
++          }
++        }
++      }
++      <ol>
++        @for (clip of clips; track clip.id) {
++          <li>{{items.get(clip.id)?.displayName || items.get(clip.id)?.name}}
++            · {{clip.start}}s + {{clip.seconds}}s · {{clip.rate}}/min</li>
++        }
++      </ol>
++    </dialog>
++  `
++})
++export class SmartSessionComponent {
++  readonly video = inject(VideoService);
++  readonly player = inject(SessionPlayer);
++  private library = inject(MediaListService);
++  private http = inject(HttpClient);
++  private scan?: Subscription;
++  minutes = 15;
++  length = 120;
++  low = 20;
++  high = 90;
++  busy = false;
++  status = signal('');
++  clips: Clip[] = [];
++  items = new Map<string, MediaItem>();
++
++  clear() { this.clips = []; this.status.set(''); }
++  cancel() { this.scan?.unsubscribe(); this.busy = false; this.clear(); }
++  ngOnDestroy() { this.scan?.unsubscribe(); }
++
++  generate() {
++    this.cancel();
++    if (![this.minutes,this.length,this.low,this.high].every(Number.isInteger) ||
++        this.minutes < 1 || this.minutes > 240 || this.length < 15 || this.length > 900 ||
++        this.length % 5 || Math.min(this.low,this.high) < 0 || Math.max(this.low,this.high) > 100) {
++      this.status.set('Use 1–240 minutes, 15–900 seconds in steps of 5 and 0–100% intensity.');
++      return;
++    }
++    const videos = (this.library.mediaListDisplayed ?? []).filter(item =>
++      (item.hasActionCounts || item.hasScript) && (item.type === MediaType.Video || item.type === MediaType.VR));
++    this.items = new Map(videos.map(item => [item.id, item]));
++    const candidates: Candidate[] = [];
++    let done = 0;
++    this.busy = true;
++    this.status.set('Reading scripts…');
++    this.scan = from(videos).pipe(
++      mergeMap(item => this.http.get<Pick<Candidate,'bins'>>('/media-action-counts',
++        {params:{id:item.id, windows:'1'}}).pipe(
++          timeout(15000), map(data => ({id:item.id, bins:data.bins})), catchError(() => of(null))
++        ), 4)
++    ).subscribe({
++      next: row => {
++        if (row?.bins?.length) candidates.push(row);
++        this.status.set('Scanned ' + (++done) + ' / ' + videos.length);
++      },
++      complete: () => {
++        this.busy = false;
++        const total = this.minutes * 60;
++        this.clips = plan(candidates, total, this.length, this.low, this.high);
++        const seconds = this.clips.reduce((sum,c) => sum + c.seconds, 0);
++        this.status.set(!seconds ? 'No usable scripts here. Try All media.' :
++          seconds + ' of ' + total + ' seconds' + (seconds < total ? ' · Shorter session available' : ''));
++      }
++    });
++  }
++}
+diff --git a/src/wwwsrc/src/app/components/video-player/video-player.component.ts b/src/wwwsrc/src/app/components/video-player/video-player.component.ts
+index b61b22f..38ccfad 100644
+--- a/src/wwwsrc/src/app/components/video-player/video-player.component.ts
++++ b/src/wwwsrc/src/app/components/video-player/video-player.component.ts
+@@ -1,3 +1,5 @@
++import { inject } from '@angular/core';
++import { SessionPlayer } from '../smart-session';
+ import { Component, OnInit, OnDestroy, ViewChild, ViewChildren, QueryList, ElementRef, AfterViewInit, ChangeDetectionStrategy, NgZone } from '@angular/core';
+ import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
+ 
+@@ -43,6 +45,7 @@ import { AlertService } from '../../services/alert.service';
+     host: { '(document:click)': 'onDocumentClick($event)' }
+ })
+ export class VideoPlayerComponent implements OnInit, OnDestroy, AfterViewInit {
++  private session = inject(SessionPlayer);
+   @ViewChild('videoNode', { static: false }) videoNodeRef!: ElementRef<HTMLVideoElement>;
+   // Debug playback stats overlay (?stats=1 in the page URL); see
+   // startStatsOverlay. Rendered only while the gate is on.
+@@ -525,6 +528,7 @@ export class VideoPlayerComponent implements OnInit, OnDestroy, AfterViewInit {
+   }
+ 
+   onPlayNext(): void {
++    if (this.session.index() >= 0) return this.session.next();
+     this.mediaListService.playNextVideo();
+   }
+ 
+@@ -581,6 +585,7 @@ export class VideoPlayerComponent implements OnInit, OnDestroy, AfterViewInit {
+   }
+ 
+   onLoadedMetadata(): void {
++    this.session.tick(0);
+     this.refreshDuration();
+     // A server transcode is a live fragmented MP4 whose mvhd carries no
+     // duration (the muxer cannot seek back to patch it), so video.duration is
+@@ -609,6 +614,7 @@ export class VideoPlayerComponent implements OnInit, OnDestroy, AfterViewInit {
+     // the target position but its timestamps start at 0 again - the service
+     // remembers the offset, so the clock and the slider show the true position.
+     const position = video.currentTime + this.videoService.positionOffsetSecs;
++    if (this.session.tick(position)) return;
+     const time = this.formatTime(Math.round(position));
+     this.currentTime = `${time.hours}:${time.minutes}:${time.seconds}`;
+     // Move the slider with playback, but never while the user is dragging it
+@@ -680,6 +686,7 @@ export class VideoPlayerComponent implements OnInit, OnDestroy, AfterViewInit {
+   }
+ 
+   onVideoEnd(): void {
++    if (this.session.index() >= 0) return this.session.next();
+     this.playNext();
+   }
+ 
+diff --git a/src/wwwsrc/src/app/services/video.service.ts b/src/wwwsrc/src/app/services/video.service.ts
+index 5b4ade1..9bf4246 100644
+--- a/src/wwwsrc/src/app/services/video.service.ts
++++ b/src/wwwsrc/src/app/services/video.service.ts
+@@ -220,8 +220,10 @@ export class VideoService {
+     this.videoVisibleSubject.next(v);
+   }
+ 
+-  playVideo(item: MediaItem): void {
+-    if (this.playingMediaItem?.id === item.id) {
++  get isExternalOutput(): boolean { return this.externalStreaming; }
++
++  playVideo(item: MediaItem, restart = false): void {
++    if (!restart && this.playingMediaItem?.id === item.id) {
+       return;
+     }
+ 
+diff --git a/src/wwwsrc/src/app/utils/session-plan.ts b/src/wwwsrc/src/app/utils/session-plan.ts
+new file mode 100644
+index 0000000..52d9681
+--- /dev/null
++++ b/src/wwwsrc/src/app/utils/session-plan.ts
+@@ -0,0 +1,62 @@
++export interface Candidate {
++  id: string;
++  // Counts per five-second window, including inactive gaps by index.
++  bins: [number, number][];
++}
++
++export interface Clip {
++  id: string;
++  start: number;
++  seconds: number;
++  rate: number;
++}
++
++// Split at empty windows. Use the busiest available window of the requested
++// length in each run, then rank those windows against the current selection.
++export function plan(items: Candidate[], total: number, length: number,
++                     from: number, to: number): Clip[] {
++  if (![total, length, from, to].every(Number.isFinite) || total <= 0 ||
++      length < 5 || from < 0 || from > 100 || to < 0 || to > 100) return [];
++  const pool: Clip[] = [];
++  const width = Math.floor(length / 5);
++  for (const item of items) {
++    const bins = item.bins;
++    for (let first = 0, end = 0; first < bins.length; first = end) {
++      end = first + 1;
++      while (end < bins.length && bins[end][0] === bins[end - 1][0] + 1) end++;
++      const size = Math.min(width, end - first);
++      if (size < Math.min(width, 3)) continue;
++      let sum = 0, peak = 0, best = first;
++      for (let j = first; j < end; j++) {
++        sum += bins[j][1];
++        if (j >= first + size) sum -= bins[j - size][1];
++        if (sum > peak) {
++          peak = sum;
++          best = Math.max(first, j - size + 1);
++        }
++      }
++      if (peak) pool.push({id: item.id, start: bins[best][0] * 5,
++        seconds: size * 5, rate: Math.round(12 * peak / size)});
++    }
++  }
++  pool.sort((a,b) => a.rate - b.rate);
++  const used = new Set<string>();
++  const result: Clip[] = [];
++  let elapsed = 0;
++  while (pool.length && elapsed < total) {
++    const fraction = Math.min(1, elapsed / Math.max(1, total - length));
++    const target = (from + (to - from) * fraction) / 100 * (pool.length - 1);
++    let pick = -1;
++    for (let i = 0; i < pool.length; i++) {
++      if (used.has(pool[i].id)) continue;
++      if (pick < 0 || Math.abs(i - target) < Math.abs(pick - target)) pick = i;
++    }
++    if (pick < 0) break;
++    const clip = pool[pick];
++    clip.seconds = Math.min(clip.seconds, total - elapsed);
++    result.push(clip);
++    used.add(clip.id);
++    elapsed += clip.seconds;
++  }
++  return result;
++}
+diff --git a/src/wwwsrc/tests/session-plan.test.mjs b/src/wwwsrc/tests/session-plan.test.mjs
+new file mode 100644
+index 0000000..54a55c0
+--- /dev/null
++++ b/src/wwwsrc/tests/session-plan.test.mjs
+@@ -0,0 +1,25 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { plan } from '../src/app/utils/session-plan.ts';
++
++const sample = (id, count, n = 8) => ({
++  id, bins: Array.from({length:n}, (_, i) => [i, count])
++});
++const items = [sample('mid', 5), sample('fast', 10), sample('slow', 1)];
++test('relative ramp, descending and partial final clip', () => {
++  const clips = plan(items, 75, 30, 0, 100);
++  assert.deepEqual(clips.map(c => c.id), ['slow','mid','fast']);
++  assert.deepEqual(clips.map(c => c.seconds), [30,30,15]);
++  assert.deepEqual(plan(items,90,30,100,0).map(c => c.rate), [120,60,12]);
++});
++test('never bridges a missing bin, repeats an item or pads a short queue', () => {
++  const bins = [[1,1],[2,1],[3,1],[7,4],[8,4],[9,4],[10,4]];
++  assert.deepEqual(plan([{id:'a',bins}],100,60,100,100),
++    [{id:'a',start:35,seconds:20,rate:48}]);
++});
++test('sliding window and minimum activity', () => {
++  assert.equal(plan([{id:'a',bins:[[0,1],[1,1],[2,2],[3,5]]}],15,15,0,0)[0].start,5);
++  assert.deepEqual(plan([sample('a',1,2)],30,15,0,100),[]);
++  assert.deepEqual(plan([],30,15,0,100),[]);
++  assert.deepEqual(plan(items,NaN,15,0,100),[]);
 +});

@@ -1,0 +1,45 @@
+name: Headless server
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - docker/**
+      - src/main.cpp
+      - patches/xtengine-web-library.patch
+      - .github/workflows/headless.yml
+permissions:
+  contents: read
+jobs:
+  planner:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: jcfain/XTEngine
+          ref: Development
+          path: engine
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: git -C engine apply "$GITHUB_WORKSPACE/patches/xtengine-web-library.patch"
+      - run: node --test tests/*.test.mjs
+        working-directory: engine/src/wwwsrc
+  package:
+    uses: ./.github/workflows/build.yml
+    with:
+      player-branch: ${{ github.head_ref || github.ref_name }}
+      player-sha: ${{ github.sha }}
+      engine-branch: Development
+      version: server
+      platform: linux-x86_64
+  container:
+    runs-on: ubuntu-24.04
+    needs: package
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: xtp-linux-x86_64
+          path: docker
+      - run: sh docker/smoke.sh

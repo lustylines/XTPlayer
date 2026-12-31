@@ -1,6 +1,8 @@
 #include "mainwindow.h"
 
 #include <QApplication>
+#include <QFile>
+#include <QDir>
 #include <QTranslator>
 #include <QLibraryInfo>
 #include <QLibrary>
@@ -543,6 +545,47 @@ int main(int argc, char *argv[])
 //        delete xtengine; // Make xtengine parent in Mainwindow
 //        delete a; // Deleteing here caused crash in gui mode
         return r;
+    }
+    // Container configuration is applied after settings load, before any
+    // listener starts. Never pass a password through the process arguments.
+    const auto library = qEnvironmentVariable("XTP_MEDIA_DIR");
+    const auto portText = qEnvironmentVariable("XTP_HTTP_PORT");
+    const auto passwordFile = qEnvironmentVariable("XTP_PASSWORD_FILE");
+    if (!library.isEmpty() || !portText.isEmpty() || !passwordFile.isEmpty()) {
+        if (!passwordFile.isEmpty()) {
+            QFile secret(passwordFile);
+            if (!secret.open(QIODevice::ReadOnly)) {
+                qCritical("Cannot read XTP_PASSWORD_FILE");
+                return 1;
+            }
+            const auto password = QString::fromUtf8(secret.readAll()).trimmed();
+            if (password.isEmpty()) {
+                qCritical("Empty XTP_PASSWORD_FILE");
+                return 1;
+            }
+            SettingsHandler::setHashedWebPass(CryptHandler::encryptPass(password));
+        }
+        if (!portText.isEmpty()) {
+            bool valid = false;
+            const auto port = portText.toUShort(&valid);
+            if (!valid || !port) {
+                qCritical("Invalid XTP_HTTP_PORT");
+                return 1;
+            }
+            SettingsHandler::setHTTPPort(port);
+        }
+        if (!library.isEmpty()) {
+            const auto path = QDir(library).absolutePath();
+            QStringList errors;
+            const auto &folders = SettingsHandler::mediaLibrarySettings;
+            if (!QFileInfo(path).isReadable() || !QFileInfo(path).isDir() ||
+                (!folders->get(LibraryType::MAIN).contains(path) &&
+                 !folders->add(LibraryType::MAIN, path, errors))) {
+                qCritical() << "Cannot add XTP_MEDIA_DIR" << path << errors;
+                return 1;
+            }
+        }
+        SettingsHandler::Save();
     }
     if(!SettingsHandler::getEnableHttpServer())
         SettingsHandler::setEnableHttpServer(true);
