@@ -2,6 +2,16 @@
 XTPlayer is a cross platform TCode media player. 
 ![Main window](/main.jpg)
 
+## Headless server and Smart Session
+
+See [Docker and standalone server setup](docker/README.md) for a private web player with persistent settings.
+
+In the web library, select a folder or filter, then open **Smart Session**. Set a target duration, maximum clip length and start/end intensity. Preview the queue before starting. The percentages rank available scripted sections by linear actions per minute. They do not change device settings. Each video appears at most once. Empty five-second windows separate runs and runs shorter than 15 seconds are excluded. The preview reports a shorter total if the selection runs out.
+
+Use the browser player. Next advances a clip, End session stops playback, and choosing a different video leaves the session. Playback uses normal media changes and seeks, so buffering can add time. The planner uses readable main or embedded stroke tracks in .funscript files. ZIP-only scripts and external playback are unsupported.
+
+For source builds apply `git -C ../XTEngine apply "$PWD/patches/xtengine-web-library.patch"` to a clean XTEngine Development checkout from the XTPlayer root before building the web bundle and engine. Test the planner from XTEngine/src/wwwsrc with `node --test tests/*.test.mjs` (Node 22.18+).
+
 ## Features: 
     * Sync VR/2d/audio/stand alone funscripts with any robot that runs under the TCode standard V2 or V3 
     * Load a folder with videos for easy access.

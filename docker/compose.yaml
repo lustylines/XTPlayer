@@ -1,0 +1,27 @@
+services:
+  xtplayer:
+    build: .
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - config:/config
+      - type: bind
+        source: ${MEDIA_DIR:?Set MEDIA_DIR to an existing media folder}
+        target: /media/xtplayer
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      XTP_PASSWORD_FILE: /run/secrets/web_password
+    secrets:
+      - web_password
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  config:
+secrets:
+  web_password:
+    file: ./password.txt
