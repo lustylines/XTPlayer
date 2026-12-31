@@ -85,7 +85,7 @@ The badge shifts continuously from blue through teal, green, gold, orange, red a
 
 The top toolbar keeps the library in view. During external playback, open **Player** for controls or **Similar** for suggestions. On narrower screens, **•••** reveals the extra tools.
 
-The bottom **↑10%** button sends a single Home command with linear set to 10% of its live range. Other axes use their normal Home targets. The original Home button is unchanged. Check your device orientation before use. Pause playback first if you want the position to hold, since subsequent script commands can override it.
+The bottom **↑90%** button sends a single Home command with linear set to 90% of its live range. Other axes use their normal Home targets. The original Home button is unchanged. Check your device orientation before use. Pause playback first if you want the position to hold, since subsequent script commands can override it.
 
 **Similar** uses shared tags (rarer tags count more), shared title words and the creator field. It shuffles groups of ten and fills in with random picks when fewer than ten videos match.
 

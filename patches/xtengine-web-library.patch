@@ -311,7 +311,7 @@ index c773759..b2872a5 100644
      QString getChannelHome(QString channel);
      QString getDelayedActions(qint64 referenceTime);
 diff --git a/src/lib/handler/websockethandler.cpp b/src/lib/handler/websockethandler.cpp
-index 66a65de..7769010 100644
+index 66a65de..3abbf21 100644
 --- a/src/lib/handler/websockethandler.cpp
 +++ b/src/lib/handler/websockethandler.cpp
 @@ -1,4 +1,5 @@
@@ -324,9 +324,9 @@ index 66a65de..7769010 100644
      if (command == "ping") {
          // Client keep-alive; reply so the client knows the server is alive.
          sendCommand("pong", QString(), client);
-+    } else if (command == "homeStrokeTen") {
++    } else if (command == "homeStrokeNinety") {
 +        TCodeHandler handler;
-+        emit tcode(handler.getAllHome(10));
++        emit tcode(handler.getAllHome(90));
      } else if (command == "tcode") {
          QString commandMessage = json["message"].toString();
          emit tcode(commandMessage);
@@ -459,42 +459,42 @@ index dc65ca7..e1bde70 100644
 \ No newline at end of file
 +#endif // T_FUNSCRIPTHANDLER_H
 diff --git a/src/tests/t_tcodehandler.cpp b/src/tests/t_tcodehandler.cpp
-index fe5a78f..667419e 100644
+index fe5a78f..545b42d 100644
 --- a/src/tests/t_tcodehandler.cpp
 +++ b/src/tests/t_tcodehandler.cpp
 @@ -14,6 +14,23 @@ void T_TCodeHandler::initTestCase()
      TCodeChannelLookup::resetLiveXRange();
  }
  
-+void T_TCodeHandler::homeStrokeTen()
++void T_TCodeHandler::homeStrokeNinety()
 +{
 +    TCodeHandler handler;
 +    const auto normal = handler.getAllHome();
 +    const auto stroke = handler.getChannelHome(TCodeChannelLookup::Stroke());
 +    QVERIFY(!stroke.isEmpty());
 +    QString expected = normal;
-+    expected.replace(stroke, "L01000S1000");
-+    QCOMPARE(handler.getAllHome(10), expected);
++    expected.replace(stroke, "L08999S1000");
++    QCOMPARE(handler.getAllHome(90), expected);
 +    QCOMPARE(handler.getAllHome(), normal);
 +    TCodeChannelLookup::setLiveXRangeMin(2000);
 +    TCodeChannelLookup::setLiveXRangeMax(8000);
-+    const auto limited = handler.getAllHome(10);
++    const auto limited = handler.getAllHome(90);
 +    TCodeChannelLookup::resetLiveXRange();
-+    QCOMPARE(limited, expected.replace("L01000S1000", "L02600S1000"));
++    QCOMPARE(limited, expected.replace("L08999S1000", "L07400S1000"));
 +}
 +
  std::shared_ptr<FunscriptAction> T_TCodeHandler::makeAction(int pos, int interval,
                                                              int lastPos, qint64 lastAt,
                                                              int curPos, qint64 curAt,
 diff --git a/src/tests/t_tcodehandler.h b/src/tests/t_tcodehandler.h
-index 0e79983..fd79425 100644
+index 0e79983..858fe22 100644
 --- a/src/tests/t_tcodehandler.h
 +++ b/src/tests/t_tcodehandler.h
 @@ -21,6 +21,7 @@ class T_TCodeHandler : public QObject
  
  private slots:
      void initTestCase();
-+    void homeStrokeTen();
++    void homeStrokeNinety();
  
      // L0 + 4-digit position + I<interval> + G<gradient>.
      void basicCommandFormat();
@@ -573,14 +573,14 @@ index d831df3..6037f98 100644
  
  /* Backend/long process progress, centred above the footer toolbar.
 diff --git a/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.css b/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.css
-index 6c9fafa..6eaa276 100644
+index 6c9fafa..0ce57c4 100644
 --- a/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.css
 +++ b/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.css
 @@ -26,6 +26,19 @@
      }
  }
  
-+.home-ten.icon-button {
++.home-ninety.icon-button {
 +    width: auto;
 +    min-width: 82px;
 +    min-height: 40px;
@@ -591,37 +591,37 @@ index 6c9fafa..6eaa276 100644
 +    color: #0e2238;
 +    font: bold 15px Arial;
 +}
-+.home-ten:hover { outline: 2px solid white; }
++.home-ninety:hover { outline: 2px solid white; }
 +
  .device-status-disconnected {
      background-color: crimson;
      color: black;
 diff --git a/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.html b/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.html
-index 7cc83ed..34fc0db 100644
+index 7cc83ed..45e1c03 100644
 --- a/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.html
 +++ b/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.html
 @@ -30,6 +30,10 @@
  <button  title="Send TCode home" name="deviceHomeButton" class="icon-button icon-button--group" (click)="sendDeviceHome()">
      <svg class="buttonImage" name="deviceHomeButtonImage"><use href="#home"></use></svg>
  </button>
-+<button type="button" title="Home all axes with linear at 10%" aria-label="Home all axes with linear at 10%"
-+    name="deviceHomeTenButton" class="icon-button icon-button--group home-ten" (click)="homeStrokeTen()">
-+    <svg class="buttonImage"><use href="#home"></use></svg>↑10%
++<button type="button" title="Home all axes with linear at 90%" aria-label="Home all axes with linear at 90%"
++    name="deviceHomeNinetyButton" class="icon-button icon-button--group home-ninety" (click)="homeStrokeNinety()">
++    <svg class="buttonImage"><use href="#home"></use></svg>↑90%
 +</button>
  @if(!getDeviceLinkHidden()) {
  <a [href]="getDeviceLink()" target="_blank">TCode device settings</a>
  }
 \ No newline at end of file
 diff --git a/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.ts b/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.ts
-index 7d88c91..66c4f5e 100644
+index 7d88c91..567b771 100644
 --- a/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.ts
 +++ b/src/wwwsrc/src/app/components/device-tools/output/output-device-tools.component.ts
 @@ -81,6 +81,10 @@ export class OutputDeviceToolsComponent implements OnInit {
      }
    }
  
-+  homeStrokeTen() {
-+    this.websocketService.send('homeStrokeTen');
++  homeStrokeNinety() {
++    this.websocketService.send('homeStrokeNinety');
 +  }
 +
    sendDeviceHome() {
