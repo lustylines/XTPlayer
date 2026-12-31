@@ -26,7 +26,6 @@ jobs:
       - run: node --test tests/*.test.mjs
         working-directory: engine/src/wwwsrc
   package:
-    if: false
     uses: ./.github/workflows/build.yml
     with:
       player-branch: ${{ github.head_ref || github.ref_name }}
@@ -36,15 +35,11 @@ jobs:
       platform: linux-x86_64
   container:
     runs-on: ubuntu-24.04
-    permissions:
-      actions: read
-      contents: read
+    needs: package
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          github-token: ${{ github.token }}
-          run-id: 53011873683
           name: xtp-linux-x86_64
           path: docker
       - run: sh docker/smoke.sh
